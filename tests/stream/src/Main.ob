@@ -1,0 +1,354 @@
+MODULE Main;
+(* Frames made by hand, for what the zstd program seldom or never writes, and for each way to break the format. The library checks them
+   alone. If the program is given a folder, it also writes them there, for a look by the zstd program: each good one as NN-good.zst with
+   its content NN-good.txt, and each bad one as NN-bad.zst. *)
+IMPORT M := Making, Writing, Whole, Samples, Zstd, D := Zstd.Decoder, Bytes, Managed := Bytes.Managed, F := IO.Files, IO, IO.Console, Process, Text;
+
+CONST Room = 400000;
+
+VAR d: D.Decoder; window, other: ARRAY Room OF BYTE; back: M.Buffer; folder: STRING; good, bad, wrong: INTEGER; shares: M.Shares;
+
+(* Unpack packed[0 .. n): the first `first` bytes in one piece, and the rest in pieces of `most`. *)
+PROCEDURE Run(format, n, first, most, limit: INTEGER; VAR size: INTEGER): INTEGER;
+VAR status, given, i: INTEGER; input, output: Bytes.Range;
+BEGIN
+  ASSERT(D.Open(d, format, limit) = D.Ok); size := 0; input.start := 0; input.count := first; given := first;
+  REPEAT
+    IF (input.count = 0) & (given < n) THEN
+      input.start := given; input.count := most; IF given + most > n THEN input.count := n - given END; INC(given, input.count)
+    END;
+    status := D.Step(d, M.packed, input, window, output);
+    ASSERT(size + output.count <= limit);
+    FOR i := 0 TO output.count - 1 DO back[size + i] := window[output.start + i] END; INC(size, output.count)
+  UNTIL (status # D.NeedOutput) & ((status # D.NeedInput) OR (given = n) & (input.count = 0));
+  IF status = D.NeedInput THEN status := D.Finish(d) END
+RETURN status
+END Run;
+
+PROCEDURE Same(n: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < n) & (back[i] = M.plain[i]) DO INC(i) END
+RETURN i = n
+END Same;
+
+(* Say what is not as it has to be. The end of the program counts them. *)
+PROCEDURE Wrong(kind: STRING; number, first, most, status, size: INTEGER);
+BEGIN
+  INC(wrong);
+  IF wrong <= 40 THEN
+    ASSERT(Console.PrintLine(kind + (" frame " + Text.FromInt(number)) + (", in pieces of " + Text.FromInt(first)) + (" and " + Text.FromInt(most))
+           + (": status " + Text.FromInt(status)) + (" at " + Text.FromInt(D.ErrorAt(d))) + (", bytes " + Text.FromInt(size))) = IO.Ok)
+  END
+END Wrong;
+
+PROCEDURE Value(a: M.Buffer; n: INTEGER): BYTES;
+VAR value: BYTES;
+BEGIN ASSERT(Managed.Freeze(a, n, value) = Managed.Ok)
+RETURN value
+END Value;
+
+PROCEDURE Save(name: STRING; number: INTEGER; a: M.Buffer; n: INTEGER);
+VAR value: BYTES; report: F.Report; path: STRING;
+BEGIN
+  IF LEN(folder) > 0 THEN
+    ASSERT(Managed.Freeze(a, n, value) = Managed.Ok);
+    path := folder + "/" + Text.FromInt(number DIV 10) + Text.FromInt(number MOD 10) + name;
+    ASSERT(F.Replace(path, value, report) = IO.Ok)
+  END
+END Save;
+
+(* The frame unpacks to M.plain, as a whole value and however it is divided; no byte of it can be left out. *)
+PROCEDURE Good;
+VAR n, i, step: INTEGER; data: BYTES;
+
+  PROCEDURE Try(format, count, first, most, limit, status, at: INTEGER);
+  VAR s, size: INTEGER;
+  BEGIN
+    s := Run(format, count, first, most, limit, size);
+    IF (s # status) OR (D.ErrorAt(d) # at) OR (size > M.size) OR (s = D.Done) & (size # M.size) OR ~Same(size) THEN Wrong("good", good, first, most, s, size) END
+  END Try;
+
+BEGIN
+  n := M.used; INC(good); Save("-good.zst", good, M.packed, n); Save("-good.txt", good, M.plain, M.size);
+  i := Zstd.Decompress(Value(M.packed, n), M.size, data); IF (i # Zstd.Ok) OR (data # Value(M.plain, M.size)) THEN Wrong("good value", good, n, 0, i, LEN(data)) END;
+  Try(D.Frame, n, n, 1, M.size, D.Done, -1); Try(D.Frames, n, n, 1, Room, D.Done, -1); Try(D.Frame, n, 0, 1, M.size, D.Done, -1);
+  IF M.size > 0 THEN i := Run(D.Frame, n, n, 1, M.size - 1, step); IF (i # D.TooLarge) OR ~Same(step) THEN Wrong("good", good, n, 0, i, step) END END;
+  step := 1 + n DIV 400; IF n > 20000 THEN step := n DIV 20 END; i := 0;
+  WHILE i < n DO Try(D.Frame, n, i, n, M.size, D.Done, -1); Try(D.Frame, i, i, 1, M.size, D.Truncated, i); INC(i, step) END;
+  M.Empty
+END Good;
+
+(* The frame is refused with this status after its byte `at`, however it is divided, and as a whole value too. *)
+PROCEDURE Bad(status, at: INTEGER);
+VAR n, s, size, first, i, step: INTEGER; data: BYTES;
+BEGIN
+  n := M.used; INC(bad); Save("-bad.zst", bad, M.packed, n); step := 1 + n DIV 400; i := 0;
+  s := Zstd.Decompress(Value(M.packed, n), Room, data); IF (s # status) OR (LEN(data) > 0) THEN Wrong("bad value", bad, n, 0, s, LEN(data)) END;
+  WHILE i <= n DO
+    s := Run(D.Frames, n, i, 1, Room, size); IF i = 0 THEN first := size END;
+    IF (s # status) OR (D.ErrorAt(d) # at) OR (size # first) OR (size > M.size) OR ~Same(size) THEN Wrong("bad", bad, i, 1, s, size) END; INC(i, step)
+  END;
+  M.Empty
+END Bad;
+
+(* The last block of a frame, a stored one of n letters. *)
+PROCEDURE Tail(n: INTEGER);
+VAR i: INTEGER;
+BEGIN M.Head(0, n, TRUE); FOR i := 0 TO n - 1 DO M.Byte(97 + i); M.Emit(97 + i) END
+END Tail;
+
+(* The start of a frame with eight letters, so that something can be repeated. *)
+PROCEDURE Some;
+VAR i: INTEGER;
+BEGIN M.Begin; M.Head(0, 8, FALSE); FOR i := 0 TO 7 DO M.Byte(65 + i); M.Emit(65 + i) END
+END Some;
+
+PROCEDURE Headers;
+VAR i: INTEGER;
+BEGIN
+  M.Begin; Tail(0); Good;                                                          (* nothing *)
+  M.Begin; Tail(5); Good;
+  M.Little(0FD2FB528H, 4); M.Byte(20H); M.Byte(5); Tail(5); Good;                  (* the size in 1 byte, and no window *)
+  M.Little(0FD2FB528H, 4); M.Byte(40H); M.Byte(0); M.Little(44, 2); M.Head(1, 300, TRUE); M.Byte(9); FOR i := 1 TO 300 DO M.Emit(9) END; Good;
+  M.Little(0FD2FB528H, 4); M.Byte(80H); M.Byte(0); M.Little(5, 4); Tail(5); Good;
+  M.Little(0FD2FB528H, 4); M.Byte(0E0H); M.Little(5, 8); Tail(5); Good;
+  M.Little(0FD2FB528H, 4); M.Byte(3); M.Byte(0); M.Little(0, 4); Tail(5); Good;    (* the dictionary number 0 means none *)
+  M.Little(0FD2FB528H, 4); M.Byte(10H); M.Byte(0); Tail(5); Good;                  (* a bit without meaning, to be ignored *)
+  M.Little(0FD2FB528H, 4); M.Byte(4); M.Byte(0); Tail(0); M.Little(51D8E999H, 4); Good;   (* the checksum of nothing *)
+  M.Little(0FD2FB528H, 4); M.Byte(4); M.Byte(0); Tail(3); M.Little(0ECDA9999H, 4); Bad(D.Corrupt, 15);
+
+  FOR i := 0 TO 3 DO M.Begin; M.Alter(i, 77); Bad(D.Corrupt, i) END;
+  M.Little(0FD2FB527H, 4); M.Byte(0); Bad(D.Unsupported, 3);                       (* zstd 0.7 *)
+  M.Little(0FD2FB528H, 4); M.Byte(8); M.Byte(0); Bad(D.Unsupported, 4);            (* the reserved bit *)
+  M.Little(0FD2FB528H, 4); M.Byte(1); M.Byte(0); M.Byte(7); Bad(D.Unsupported, 6); (* a dictionary *)
+  M.Little(0FD2FB528H, 4); M.Byte(0); M.Byte(0F8H);                 (* 2 TiB; it does not matter while the limit is not over the window *)
+  ASSERT((Run(D.Frame, 6, 6, 1, Room + 1, i) = D.WindowTooLarge) & (D.ErrorAt(d) = 5) & (D.WindowNeeded(d) = Room + 1) & (i = 0));
+  ASSERT((Run(D.Frame, 6, 6, 1, Room, i) = D.Truncated) & (D.WindowNeeded(d) = Room)); M.Empty;
+  M.Little(0FD2FB528H, 4); M.Byte(0E0H); M.Little(-1, 7); M.Byte(255); Bad(D.TooLarge, 12);
+  M.Little(0FD2FB528H, 4); M.Byte(20H); M.Byte(6); Tail(5); Bad(D.Corrupt, 13);    (* less than announced *)
+  M.Little(0FD2FB528H, 4); M.Byte(20H); M.Byte(4); M.Head(0, 5, TRUE); Bad(D.Corrupt, 8);   (* more *)
+  M.Begin; M.Head(1, 1024, TRUE); M.Byte(9); FOR i := 1 TO 1024 DO M.Emit(9) END; Good;   (* a full block, so the limit is one byte less *)
+  M.Begin; M.Head(3, 0, TRUE); Bad(D.Corrupt, 8);
+  M.Begin; M.Head(0, 1025, TRUE); Bad(D.Corrupt, 8);                               (* a block larger than the window *)
+  M.Begin; M.Head(1, 1025, TRUE); Bad(D.Corrupt, 8);
+  M.Begin; M.Head(2, 0, TRUE); Bad(D.Corrupt, 8)
+END Headers;
+
+PROCEDURE Frames;
+VAR size, n: INTEGER;
+BEGIN
+  M.Little(184D2A50H, 4); M.Little(3, 4); M.Little(1, 3); M.Begin; Tail(4); n := M.used;   (* skipped, then read *)
+  ASSERT((Run(D.Frames, n, n, 1, 4, size) = D.Done) & (size = 4)); ASSERT(Same(4));
+  M.Little(184D2A5FH, 4); M.Little(0, 4); M.Begin; Tail(0); M.Begin; M.Head(0, 1, TRUE); M.Byte(99); M.Emit(99);
+  ASSERT((Run(D.Frames, M.used, M.used, 1, 5, size) = D.Done) & (size = 5)); ASSERT(Same(5));
+  ASSERT((Run(D.Frames, M.used, 0, 1, 5, size) = D.Done) & (size = 5)); ASSERT(Same(5));
+  ASSERT((Run(D.Frames, M.used, 0, 1, 4, size) = D.TooLarge) & (size = 4));         (* one limit for all *)
+  ASSERT((Run(D.Frame, M.used, M.used, 1, 5, size) = D.Done) & (size = 4));         (* one frame only *)
+  ASSERT((Run(D.Frames, n, n, 1, 5, size) = D.Done) & (Run(D.Frames, n + 6, n, 1, 5, size) = D.Truncated) & (D.ErrorAt(d) = n + 6));
+  M.Shorten(n); M.Byte(0); ASSERT((Run(D.Frames, M.used, M.used, 1, 5, size) = D.TrailingData) & (D.ErrorAt(d) = n) & (size = 4));
+  ASSERT((Run(D.Frames, 0, 0, 1, 5, size) = D.Truncated) & (D.ErrorAt(d) = 0));
+  M.Empty; M.Little(184D2A50H, 4); M.Little(2, 4); M.Little(0, 2);                  (* nothing but a skipped one *)
+  ASSERT((Run(D.Frames, 10, 10, 1, 5, size) = D.Done) & (size = 0) & (Run(D.Frame, 10, 10, 1, 5, size) = D.Truncated) & (D.ErrorAt(d) = 10));
+  M.Empty; M.Little(184D2A50H, 4); M.Little(0FFFFFFFFH, 4); M.Byte(1);
+  ASSERT((Run(D.Frames, 9, 9, 1, 5, size) = D.Truncated) & (D.ErrorAt(d) = 9)); M.Empty
+END Frames;
+
+(* The literals in each form of header, in a block without sequences. *)
+PROCEDURE Literals;
+VAR i, k, n, form, part: INTEGER;
+
+  PROCEDURE Plain(form, n: INTEGER);
+  BEGIN
+    IF form = 1 THEN M.Put(4 + n MOD 16 * 16); M.Put(n DIV 16) ELSIF form = 3 THEN M.Put(12 + n MOD 16 * 16); M.Put(n DIV 16 MOD 256); M.Put(n DIV 4096)
+    ELSE M.Put(n * 8) END   (* 0 or 2: the upper bit of the form is the lowest of n *)
+  END Plain;
+
+  (* The same with one literal for all. *)
+  PROCEDURE Repeated(form, n: INTEGER);
+  VAR i: INTEGER;
+  BEGIN Plain(form, n); M.Turn(1); M.Put(77); M.Put(0); FOR i := 1 TO n DO M.Emit(77) END
+  END Repeated;
+
+  (* 0 and 1 in one bit each: the weight of 0 is given, that of 1 follows from it. *)
+  PROCEDURE Two;
+  BEGIN M.Put(128); M.Put(10H)
+  END Two;
+
+  PROCEDURE Packed(kind, form, n, size: INTEGER);
+  VAR v, k: INTEGER;
+  BEGIN
+    k := 3; IF form = 2 THEN v := n * 16 + size * 40000H; k := 4 ELSIF form = 3 THEN v := n * 16 + size * 400000H; k := 5 ELSE v := n * 16 + size * 4000H END;
+    v := v + kind + 4 * form; WHILE k > 0 DO M.Put(v MOD 256); v := v DIV 256; DEC(k) END
+  END Packed;
+
+BEGIN
+  FOR form := 0 TO 3 DO
+    n := 6 + form DIV 2; M.Begin; Plain(form, n); FOR i := 0 TO n - 1 DO M.Put(48 + i); M.Emit(48 + i) END; M.Put(0); M.Close(TRUE); Good;
+    M.Begin; Repeated(form, n + 2); M.Close(TRUE); Good
+  END;
+  M.Begin; Plain(1, 1000); FOR i := 0 TO 999 DO M.Put(i MOD 256); M.Emit(i MOD 256) END; M.Put(0); M.Close(TRUE); Good;
+  M.BeginLarge; Plain(3, 131000); FOR i := 0 TO 130999 DO M.Put(i MOD 251); M.Emit(i MOD 251) END; M.Put(0); M.Close(TRUE); Good;
+
+  (* Huffman, one stream of 13 literals: a table of 2 bytes and 13 bits with their mark. *)
+  M.Begin; Packed(2, 0, 13, 4); Two; FOR i := 0 TO 12 DO n := ORD(i MOD 3 = 0); M.Field(n, 1); M.Emit(n) END; M.Bits; M.Put(0); M.Close(FALSE);
+  (* then the same table again, for one stream and for four *)
+  Packed(3, 0, 5, 1); FOR i := 0 TO 4 DO M.Field(i MOD 2, 1); M.Emit(i MOD 2) END; M.Bits; M.Put(0); M.Close(FALSE);
+  Packed(3, 1, 11, 10); M.Put(1); M.Put(0); M.Put(1); M.Put(0); M.Put(1); M.Put(0);
+  FOR i := 0 TO 10 DO M.Field(ORD(i > 4), 1); M.Emit(ORD(i > 4)); IF (i MOD 3 = 2) OR (i = 10) THEN M.Bits END END; M.Put(0); M.Close(TRUE); Good;
+
+  FOR form := 2 TO 3 DO
+    M.Begin; Packed(2, form, 40, 16); Two; M.Put(2); M.Put(0); M.Put(2); M.Put(0); M.Put(2); M.Put(0);
+    FOR i := 0 TO 39 DO n := ORD(i MOD 7 < 3); M.Field(n, 1); M.Emit(n); IF i MOD 10 = 9 THEN M.Bits END END; M.Put(0); M.Close(TRUE); Good
+  END;
+
+  (* Four streams need 6 literals (erratum 7297 of RFC 8878): each of the first three has a quarter, rounded up, and the last one the
+     rest, or none. The number is all that is wrong with 0 to 5 here. First with a table, then with the table of the block before. *)
+  FOR form := 2 TO 3 DO
+    FOR n := 0 TO 7 DO
+      M.Begin; IF form = 3 THEN Packed(2, 0, 5, 3); Two; FOR i := 0 TO 4 DO M.Field(i MOD 2, 1); M.Emit(i MOD 2) END; M.Bits; M.Put(0); M.Close(FALSE) END;
+      Packed(form, 1, n, 10 + 2 * ORD(form = 2)); IF form = 2 THEN Two END; FOR i := 1 TO 3 DO M.Put(1); M.Put(0) END; part := (n + 3) DIV 4;
+      FOR k := 0 TO 3 DO
+        IF k = 3 THEN part := n - 3 * part END;
+        FOR i := 1 TO part DO M.Field(ORD(k = 1), 1); IF n >= 6 THEN M.Emit(ORD(k = 1)) END END; M.Bits
+      END;
+      M.Put(0); M.Close(TRUE); IF n < 6 THEN Bad(D.Corrupt, M.used - 1) ELSE Good END
+    END
+  END;
+
+  M.Begin; M.Put(12); M.Close(TRUE); Bad(D.Corrupt, 9);                             (* no room for the header *)
+  M.Begin; Plain(0, 5); M.Put(1); M.Close(TRUE); Bad(D.Corrupt, 10);                (* nor for the literals *)
+  M.Begin; Plain(3, 1025); FOR i := 1 TO 1025 DO M.Put(1) END; M.Close(TRUE); Bad(D.Corrupt, 8);
+  M.Begin; Packed(3, 0, 5, 1); M.Put(63); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 13);     (* no table before *)
+  M.Begin; Packed(2, 0, 5, 3); M.Put(128); M.Put(0); M.Put(63); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 15);   (* no weight at all *)
+  M.Begin; Packed(2, 0, 5, 3); M.Put(128); M.Put(20H); M.Put(63); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 15); (* no code of full length *)
+  M.Begin; Packed(2, 0, 5, 3); M.Put(128); M.Put(0C0H); M.Put(63); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 15);   (* longer than 11 bits *)
+  M.Begin; Packed(2, 0, 5, 3); M.Put(129); M.Put(13H); M.Put(63); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 15);   (* no power of two *)
+  M.Begin; Packed(2, 0, 5, 3); Two; M.Put(0); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 15);     (* no mark *)
+  M.Begin; Packed(2, 0, 5, 3); Two; M.Put(127); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 15);   (* one bit too many *)
+  M.Begin; Packed(2, 0, 5, 3); Two; M.Put(31); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 15);    (* one too few *)
+  M.Begin; Packed(2, 0, 5, 2); Two; M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 14);               (* no stream *)
+  M.Begin; Packed(2, 1, 8, 12); Two; M.Put(1); M.Put(0); M.Put(1); M.Put(0); M.Put(9); M.Put(0); FOR i := 1 TO 4 DO M.Put(7) END; M.Put(0);
+  M.Close(TRUE); Bad(D.Corrupt, 24);                                                (* the fourth stream begins after the end *)
+  M.Begin; Packed(2, 1, 8, 6); Two; FOR i := 1 TO 4 DO M.Put(7) END; M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 18)
+END Literals;
+
+(* Sequences whose codes are given by one byte each, so that every bit is known. *)
+PROCEDURE Sequences;
+VAR i, k, x, literals, offset: INTEGER;
+
+  (* 3000 bytes in stored blocks, in a window of 1024. *)
+  PROCEDURE Long;
+  VAR i: INTEGER;
+  BEGIN M.Begin; FOR i := 0 TO 2999 DO IF i MOD 1000 = 0 THEN M.Head(0, 1000, FALSE) END; M.Byte(i * i DIV 7 MOD 256); M.Emit(i * i DIV 7 MOD 256) END
+  END Long;
+
+BEGIN
+  (* Each meaning of the offset values 1 to 3, with and without literals, one after the other. *)
+  M.Begin; M.Head(0, 20, FALSE); FOR i := 0 TO 19 DO M.Byte(97 + i); M.Emit(97 + i) END;
+  M.One(65, 2, 1, 3, 1, FALSE); M.One(65, 1, 2, 4, 0, FALSE); M.One(66, 1, 3, 5, 2, FALSE); M.One(67, 3, 9, 6, 0, FALSE);
+  M.One(68, 0, 1, 7, 0, FALSE); M.One(69, 0, 2, 8, 0, FALSE); M.One(70, 0, 3, 9, 3, FALSE); M.One(71, 4, 1, 34, 0, TRUE); Good;
+
+  (* Any of them in any order: 40 frames of 25 blocks. *)
+  x := 1;
+  FOR k := 1 TO 40 DO
+    M.Begin; M.Head(0, 20, FALSE); FOR i := 0 TO 19 DO M.Byte(97 + i); M.Emit(97 + i) END;
+    FOR i := 1 TO 25 DO
+      x := x * 69069 MOD 100000000H + 1; literals := x DIV 65536 MOD 4; offset := 1 + x DIV 262144 MOD 6;
+      IF (M.Distance(literals, offset) <= 0) OR (M.Distance(literals, offset) > M.size + literals) THEN offset := 8 END;
+      M.One(48 + i, literals, offset, 3 + x DIV 4194304 MOD 32, x DIV 134217728 MOD 3, i = 25)
+    END;
+    Good
+  END;
+
+  Some; M.Letters(97, 0); M.Put(1); M.Put(54H); M.Put(0); M.Put(1); M.Put(0); M.Field(1, 1); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 26);   (* offset 1 - 1 *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(1); M.Put(3); M.Put(0); M.Field(5, 3); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 27);   (* 10 back, there are 9 *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(1); M.Put(3); M.Put(0); M.Field(4, 3); M.Bits; M.Close(TRUE); M.Model(97, 1, 12, 3); Good;     (* 9 back *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(2); M.Put(0); M.Put(0); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 27);                  (* 2 literals of 1 *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(55H); M.Put(1); M.Put(0); M.Put(0); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 27);                  (* reserved bits *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(36); M.Put(0); M.Put(0); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 27);                 (* no such codes *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(1); M.Put(32); M.Put(0); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 27);
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(1); M.Put(0); M.Put(53); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 27);
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(1); M.Put(0); M.Put(0); M.Field(0, 1); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 27);   (* a bit too many *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(1); M.Put(1); M.Put(0); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 27);                  (* and too few *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(1); M.Put(0); M.Put(0); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 27);                (* no mark *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(54H); M.Put(1); M.Put(0); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 26);                          (* no bits *)
+  Some; M.Letters(97, 1); M.Put(1); M.Put(0FCH); M.Put(1); M.Close(TRUE); Bad(D.Corrupt, 24);                                             (* codes as before, but there are none *)
+  Some; M.Letters(97, 1); M.Put(128); M.Put(0); M.Close(TRUE); M.Emit(97); Good;                                                          (* 0 in two bytes *)
+  Some; M.Letters(97, 1); M.Put(128); M.Put(0); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 24);
+  Some; M.Letters(97, 1); M.Put(0); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 23);                                                          (* more after no sequences *)
+  Some; M.Letters(97, 1); M.Put(255); M.Put(0); M.Close(TRUE); Bad(D.Corrupt, 23);
+  Some; M.Letters(97, 1); M.Put(1); M.Close(TRUE); Bad(D.Corrupt, 22);
+
+  (* The window size of the frame is the farthest that a repeat may reach, even if there is more data. *)
+  Long; M.One(97, 1, 1024 + 3, 20, 2, TRUE); Good; Long; M.One(97, 1, 1025 + 3, 20, 2, TRUE); Bad(D.Corrupt, M.used - 1);
+  Long; M.One(97, 1, 3001 + 3, 20, 2, TRUE); Bad(D.Corrupt, M.used - 1);
+
+  (* Codes as before, after codes of one byte. *)
+  M.Begin; M.Head(0, 8, FALSE); FOR i := 0 TO 7 DO M.Byte(65 + i); M.Emit(65 + i) END; M.One(97, 2, 9, 5, 0, FALSE);
+  M.Letters(97, 2); M.Put(1); M.Put(0FCH); M.Field(1, 3); M.Bits; M.Close(TRUE); M.Model(97, 2, 9, 5); Good;
+
+  (* The number of sequences in two and three bytes. *)
+  M.BeginLarge; M.Letters(120, 1); M.Put(128); M.Put(1); M.Put(54H); M.Put(1); M.Put(0); M.Put(0); M.Bits; M.Close(TRUE); M.Model(120, 1, 1, 3); Good;
+  M.BeginLarge; M.Head(0, 5, FALSE); FOR i := 0 TO 4 DO M.Byte(97 + i); M.Emit(97 + i) END;
+  M.Letters(97, 0); M.Put(255); M.Put(3); M.Put(0); M.Put(54H); M.Put(0); M.Put(0); M.Put(0); M.Bits; M.Close(TRUE);
+  FOR i := 1 TO 7F03H DO M.Model(97, 0, 1, 3) END; Good;
+  M.BeginLarge; M.Letters(120, 1); M.Put(255); M.Put(255); M.Put(255); M.Put(54H); M.Put(0); M.Put(0); M.Put(1); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 18);
+
+  (* Tables that are described, each with one symbol for all states: 5 bits begin each code, and no bits follow. *)
+  M.Begin; M.Head(0, 8, FALSE); FOR i := 0 TO 7 DO M.Byte(65 + i); M.Emit(65 + i) END; M.Letters(97, 6); M.Put(2); M.Put(0A8H);
+  FOR k := 0 TO 2 DO FOR i := 0 TO 63 DO shares[i] := 0 END; shares[3 - k DIV 2 * 3] := 32; M.Table(shares, 5) END;
+  M.Field(9, 5); M.Field(31, 5); M.Field(0, 5); M.Field(1, 3); M.Field(3, 3); M.Bits; M.Close(TRUE);
+  M.Model(97, 3, 9, 3); M.Model(100, 3, 11, 3); Good;
+  Some; M.Letters(97, 1); M.Put(1); M.Put(94H); M.Put(5); M.Put(0); M.Put(0); M.Put(0); M.Put(1); M.Close(TRUE); Bad(D.Corrupt, 28);      (* a table of 2^10 states *)
+
+  (* A block may not become larger than the window, nor than what the header announces. *)
+  M.Begin; M.Head(0, 20, FALSE); FOR i := 0 TO 19 DO M.Byte(97); M.Emit(97) END;
+  M.Letters(97, 0); M.Put(1); M.Put(54H); M.Put(0); M.Put(0); M.Put(45); M.Field(1025 - 515, 9); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 39);
+  M.Begin; M.Head(0, 20, FALSE); FOR i := 0 TO 19 DO M.Byte(97); M.Emit(97) END;                  (* the same with literals at the end *)
+  M.Letters(97, 30); M.Put(1); M.Put(54H); M.Put(0); M.Put(0); M.Put(45); M.Field(1000 - 515, 9); M.Bits; M.Close(TRUE); Bad(D.Corrupt, 69);
+  M.BeginLarge; M.Letters(97, 3); M.Put(2); M.Put(54H); M.Put(1); M.Put(0); M.Put(52); M.Field(65535, 16); M.Field(65535, 16); M.Bits; M.Close(TRUE);
+  Bad(D.Corrupt, 22)
+END Sequences;
+
+(* Frames of the zstd program. Their content is known from its rule. *)
+PROCEDURE Sample(hex: STRING; numbers: INTEGER);
+VAR i: INTEGER;
+
+  PROCEDURE Write(n: INTEGER);
+  BEGIN IF n > 9 THEN Write(n DIV 10) END; M.Emit(48 + n MOD 10)
+  END Write;
+
+BEGIN
+  M.Hex(hex);
+  FOR i := 0 TO numbers - 1 DO Write(i * i); M.Emit(32); IF i MOD 7 = 0 THEN Write(2 * i * i); M.Emit(32) END END;
+  Good
+END Sample;
+
+PROCEDURE Calls;
+VAR input, output: Bytes.Range; k: INTEGER; fresh: D.Decoder;
+BEGIN
+  input.count := 0; ASSERT((D.Step(fresh, M.packed, input, window, output) = D.InvalidState) & (D.Finish(fresh) = D.InvalidState));
+  ASSERT((D.Open(d, 0, 1) = D.InvalidRange) & (D.Open(d, D.Frame, -1) = D.InvalidRange));
+  M.Begin; M.Head(0, 9, FALSE); FOR k := 1 TO 9 DO M.Byte(k); M.Emit(k) END; Tail(3);
+  ASSERT(D.Open(d, D.Frame, 100) = D.Ok); input.start := 5; input.count := M.Size; output.start := 7; output.count := 8;
+  ASSERT(D.Step(d, M.packed, input, window, output) = D.InvalidRange); ASSERT((input.start = 5) & (output.start = 7) & (output.count = 8));
+  input.start := 0; input.count := 6; ASSERT(D.Step(d, M.packed, input, window, output) = D.NeedInput); ASSERT(D.WindowNeeded(d) = 100);
+  input.count := M.used - 6; ASSERT(D.Step(d, M.packed, input, window, output) = D.NeedOutput); ASSERT(output.count = 9);
+  (* The window belongs to the decoder now: another length, or an array that ends differently. *)
+  ASSERT(D.Step(d, M.packed, input, back, output) = D.InvalidState); ASSERT(D.Step(d, M.packed, input, other, output) = D.InvalidState);
+  ASSERT((D.Step(d, M.packed, input, window, output) = D.Done) & (output.start = 9) & (output.count = 3));
+  ASSERT((D.Step(d, M.packed, input, window, output) = D.Done) & (output.count = 0)); M.Empty;
+  M.Begin; M.Head(0, 3, FALSE); FOR k := 1 TO 3 DO M.Byte(k) END; Tail(3); M.Empty;           (* so few bytes that only the length tells *)
+  ASSERT(D.Open(d, D.Frame, 100) = D.Ok); input.start := 0; input.count := 12;
+  ASSERT((D.Step(d, M.packed, input, window, output) = D.NeedOutput) & (output.count = 3));
+  ASSERT(D.Step(d, M.packed, input, back, output) = D.InvalidState)   (* an array of another length *)
+END Calls;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  IF Process.Argument(0, folder) # Process.Ok THEN folder := "" END; M.Empty;
+  Calls; Headers; Frames; Literals; Sequences; Sample(Samples.First, 400); Sample(Samples.Second, 1000);
+  ASSERT(Console.PrintLine("good frames " + Text.FromInt(good) + (", bad frames " + Text.FromInt(bad))) = IO.Ok);
+  ASSERT(wrong = 0); Whole.Run; Writing.Run; Whole.Long
+RETURN 0 END main;
+END Main.

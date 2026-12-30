@@ -1,0 +1,48 @@
+MODULE Main;
+(* Both streams in a program without a heap. *)
+IMPORT Bytes, D := Zstd.Decoder, E := Zstd.Encoder;
+
+CONST Size = 300000;
+
+VAR
+  d: D.Decoder; packed: ARRAY 64 OF BYTE; window: ARRAY 2000 OF BYTE; n: INTEGER;
+  e: E.Encoder; data, small: ARRAY Size OF BYTE; large: ARRAY 524288 + D.Margin OF BYTE;
+
+PROCEDURE Little(v, count: INTEGER);
+BEGIN WHILE count > 0 DO packed[n] := v MOD 256; v := v DIV 256; INC(n); DEC(count) END
+END Little;
+
+(* A frame made by hand. *)
+PROCEDURE Unpack;
+VAR input, output: Bytes.Range; i: INTEGER;
+BEGIN
+  Little(0FD2FB528H, 4); Little(0, 2);                                  (* a frame with a window of 1 KiB *)
+  Little(8 * 3, 3); Little(636261H, 3);                                 (* a stored block: abc *)
+  Little(1 + 4 + 8 * 8, 3); Little(8 + 7800H, 2); Little(1, 1); Little(54H, 1); Little(1, 1); Little(2, 1); Little(9, 1);
+  Little(7, 1);                                                         (* a compressed one: x, then 12 bytes from 4 places before *)
+  ASSERT(D.Open(d, D.Frame, 16) = D.Ok); input.start := 0; input.count := n;
+  ASSERT((D.Step(d, packed, input, window, output) = D.NeedOutput) & (output.count = 3));
+  ASSERT((D.Step(d, packed, input, window, output) = D.Done) & (output.start = 3) & (output.count = 13) & (input.count = 0));
+  FOR i := 0 TO 15 DO ASSERT(window[i] = ORD(i MOD 4 = 3) * 120 + ORD(i MOD 4 # 3) * (97 + i MOD 4)) END
+END Unpack;
+
+(* Three blocks with literals and repeats, there and back. *)
+PROCEDURE PackAndUnpack;
+VAR input, room, output: Bytes.Range; i, x, at, status: INTEGER;
+BEGIN
+  x := 1; FOR i := 0 TO Size - 1 DO x := x * 69069 MOD 100000000H + 1; IF i MOD 100 < 60 THEN data[i] := 97 + x DIV 65536 MOD 26 ELSE data[i] := data[i - 50] END END;
+  ASSERT(E.Open(e, Size) = E.Ok); input.start := 0; input.count := Size; room.start := 0; room.count := Size;
+  ASSERT((E.Step(e, data, input, small, room) = E.NeedInput) & (input.count = 0));
+  ASSERT((E.Finish(e, small, room) = E.Done) & (room.start < Size DIV 2));
+  ASSERT(D.Open(d, D.Frame, Size) = D.Ok); input.start := 0; input.count := room.start; at := 0;
+  REPEAT
+    status := D.Step(d, small, input, large, output);
+    FOR i := 0 TO output.count - 1 DO ASSERT(large[output.start + i] = data[at + i]) END; INC(at, output.count)
+  UNTIL status # D.NeedOutput;
+  ASSERT((status = D.Done) & (at = Size) & (input.count = 0))
+END PackAndUnpack;
+
+PROCEDURE main(): INTEGER;
+BEGIN Unpack; PackAndUnpack
+RETURN 0 END main;
+END Main.

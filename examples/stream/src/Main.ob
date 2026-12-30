@@ -1,0 +1,81 @@
+MODULE Main;
+(* stream unpack IN.zst OUT
+   stream pack IN OUT.zst
+   Files of any size in fixed memory. OUT appears only when everything was read, and for unpack verified. *)
+IMPORT Bytes, IO, IO.Console, F := IO.Files, Process, Text, Zstd, D := Zstd.Decoder, E := Zstd.Encoder;
+
+CONST
+  Window = 8388608;             (* the memory that a file may ask for: 8 MiB, as RFC 8878 recommends *)
+  Limit = 100000000000;         (* the most bytes that we are willing to write *)
+
+VAR
+  decoder: D.Decoder; packed: ARRAY 65536 OF BYTE; window: ARRAY Window + D.Margin OF BYTE;
+  encoder: E.Encoder; data: ARRAY 65536 OF BYTE;
+
+(* What went wrong, for a person. *)
+PROCEDURE Explain(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = D.WindowTooLarge THEN
+    text := "this file needs " + Text.FromInt((D.WindowNeeded(decoder) + 1048575) DIV 1048576)
+      + (" MiB of memory; allowed are " + Text.FromInt(LEN(window) DIV 1048576))
+  ELSE text := Zstd.Describe(status) + (", at byte " + Text.FromInt(D.ErrorAt(decoder)))
+  END
+RETURN text
+END Explain;
+
+(* Unpack from one open file to another. The result is D.Done if all is well. *)
+PROCEDURE Unpack(VAR from, to: F.File): INTEGER;
+VAR status, n: INTEGER; input, output: Bytes.Range; more: BOOLEAN;
+BEGIN
+  status := D.Open(decoder, D.Frames, Limit); ASSERT(status = D.Ok); more := TRUE; status := D.NeedInput;
+  WHILE more & (status = D.NeedInput) DO
+    more := F.ReadSome(from, packed, 0, LEN(packed), n) = IO.Ok;
+    IF more THEN
+      input.start := 0; input.count := n;
+      REPEAT
+        status := D.Step(decoder, packed, input, window, output);
+        IF output.count > 0 THEN ASSERT(F.WriteAllRange(to, window, output, n) = IO.Ok) END
+      UNTIL status # D.NeedOutput
+    END
+  END;
+  IF status = D.NeedInput THEN status := D.Finish(decoder) END   (* no more input *)
+RETURN status
+END Unpack;
+
+(* Pack from one open file to another. Data can always be packed, so nothing is to be checked but the files. *)
+PROCEDURE Pack(VAR from, to: F.File);
+VAR status, n: INTEGER; input, room, full: Bytes.Range;
+
+  (* Write what is in `packed`, and make the whole array free again. *)
+  PROCEDURE Empty;
+  BEGIN
+    full.start := 0; full.count := room.start; ASSERT(F.WriteAllRange(to, packed, full, n) = IO.Ok); room.start := 0; room.count := LEN(packed)
+  END Empty;
+
+BEGIN
+  ASSERT(E.Open(encoder, E.Unknown) = E.Ok); room.start := 0; room.count := LEN(packed);
+  WHILE F.ReadSome(from, data, 0, LEN(data), n) = IO.Ok DO
+    input.start := 0; input.count := n;
+    WHILE E.Step(encoder, data, input, packed, room) = E.NeedOutput DO Empty END
+  END;
+  REPEAT status := E.Finish(encoder, packed, room); Empty UNTIL status = E.Done
+END Pack;
+
+PROCEDURE main(): INTEGER;
+VAR do, in, out: STRING; from, to: F.File; new: F.Replacement; report: F.Report; status, code: INTEGER;
+BEGIN
+  code := 1;
+  IF (Process.Argument(0, do) # Process.Ok) OR (Process.Argument(1, in) # Process.Ok) OR (Process.Argument(2, out) # Process.Ok)
+     OR (do # "pack") & (do # "unpack") THEN ASSERT(Console.ErrorLine("usage: stream unpack IN.zst OUT, or stream pack IN OUT.zst") = IO.Ok)
+  ELSIF F.OpenRead(from, in) # IO.Ok THEN ASSERT(Console.ErrorLine("cannot read " + in) = IO.Ok)
+  ELSIF F.BeginReplace(new, to, out, report) # IO.Ok THEN ASSERT(Console.ErrorLine("cannot write " + out) = IO.Ok)
+  ELSE
+    IF do = "pack" THEN Pack(from, to); status := D.Done ELSE status := Unpack(from, to) END;
+    IF status = D.Done THEN ASSERT(F.FinishReplace(new, report) = IO.Ok); code := 0
+    ELSE ASSERT(F.CancelReplace(new, report) = IO.Ok); ASSERT(Console.ErrorLine(in + ": " + Explain(status)) = IO.Ok)
+    END;
+    ASSERT(F.Close(from) = IO.Ok)
+  END
+RETURN code END main;
+END Main.

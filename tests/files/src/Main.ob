@@ -1,0 +1,147 @@
+MODULE Main;
+(* The library against files of the zstd program. The first argument says what to do, the last one is the seed of the random numbers:
+     make      write the data to a folder, as 0000, 0001 ..., and print how many files there are
+     check     unpack the packed files of the second folder and compare them with those of the first; one that is missing is an error
+     pack      pack the files of a folder whole and in pieces, and unpack them again; the results in the second folder are for zstd
+     damage    cut and change the small packed files of a folder; write each to the second one, and print its number, the status here,
+               and the place. In pieces everything has to be the same *)
+IMPORT Data, Random, Bytes, Managed := Bytes.Managed, D := Zstd.Decoder, E := Zstd.Encoder, Zstd, F := IO.Files, IO, IO.Console, Process, Text;
+
+CONST Kinds = Data.Kinds; Tiny = 21; Sizes = 8;
+
+VAR plain, back, first: Data.Buffer; packed: ARRAY 8400000 OF BYTE; window: ARRAY 8388608 + D.Margin OF BYTE; d: D.Decoder; encoder: E.Encoder; r: Random.State;
+
+PROCEDURE Say(s: STRING);
+BEGIN ASSERT(Console.PrintLine(s) = IO.Ok)
+END Say;
+
+PROCEDURE Word(at: INTEGER): STRING;
+VAR s: STRING;
+BEGIN ASSERT(Process.Argument(at, s) = Process.Ok)
+RETURN s
+END Word;
+
+PROCEDURE Name(folder: STRING; n: INTEGER): STRING;
+RETURN folder + "/" + Text.FromInt(n DIV 1000) + Text.FromInt(n DIV 100 MOD 10) + Text.FromInt(n DIV 10 MOD 10) + Text.FromInt(n MOD 10)
+END Name;
+
+PROCEDURE Read(name: STRING; VAR a: ARRAY OF BYTE): INTEGER;
+VAR f: F.File; n, k: INTEGER;
+BEGIN
+  IF F.OpenRead(f, name) = IO.Ok THEN
+    n := 0; WHILE F.ReadSome(f, a, n, LEN(a) - n, k) = IO.Ok DO INC(n, k) END; ASSERT(F.Close(f) = IO.Ok)
+  ELSE n := -1 END
+RETURN n
+END Read;
+
+PROCEDURE Write(name: STRING; a: ARRAY OF BYTE; n: INTEGER);
+VAR value: BYTES; report: F.Report;
+BEGIN ASSERT(Managed.Freeze(a, n, value) = Managed.Ok); ASSERT(F.Replace(name, value, report) = IO.Ok)
+END Write;
+
+PROCEDURE Length(i: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  CASE i OF 0: n := 300 | 1: n := 5000 | 2: n := 70000 | 3: n := 131071 | 4: n := 131072 | 5: n := 131073 | 6: n := 262144 | 7: n := 400000 END
+RETURN n
+END Length;
+
+PROCEDURE MakeAll(folder: STRING);
+VAR i, k, n: INTEGER;
+BEGIN
+  FOR i := 0 TO Tiny - 1 DO Data.Make(r, i MOD Kinds, i, plain); Write(Name(folder, i), plain, i) END; n := Tiny;
+  FOR k := 0 TO Kinds - 1 DO FOR i := 0 TO Sizes - 1 DO Data.Make(r, k, Length(i), plain); Write(Name(folder, n), plain, Length(i)); INC(n) END END;
+  Say(Text.FromInt(n))
+END MakeAll;
+
+(* Unpack packed[0 .. n) in pieces of at most `most` bytes, or as a whole if that is 0. *)
+PROCEDURE Unpack(n, most: INTEGER; VAR size: INTEGER): INTEGER;
+VAR status, left, i, m: INTEGER; input, output: Bytes.Range;
+BEGIN
+  ASSERT(D.Open(d, D.Frames, Data.Size) = D.Ok); size := 0; left := n; input.count := 0; input.start := 0;
+  REPEAT
+    IF input.count = 0 THEN
+      m := left; IF most > 0 THEN m := 1 + Data.Below(r, most) END; IF m > left THEN m := left END; input.count := m; DEC(left, m)
+    END;
+    status := D.Step(d, packed, input, window, output);
+    FOR i := 0 TO output.count - 1 DO back[size + i] := window[output.start + i] END; INC(size, output.count)
+  UNTIL (status # D.NeedOutput) & ((status # D.NeedInput) OR (left = 0));
+  IF status = D.NeedInput THEN status := D.Finish(d) END
+RETURN status
+END Unpack;
+
+PROCEDURE Check(folder, from: STRING);
+VAR n, i, k, size, most, wrong: INTEGER; bytes, value, whole: BYTES; right: BOOLEAN;
+BEGIN
+  wrong := 0;
+  FOR i := 0 TO Tiny + Kinds * Sizes - 1 DO
+    size := Read(Name(folder, i), plain); n := Read(Name(from, i) + ".zst", packed); ASSERT((size >= 0) & (n >= 0)); right := TRUE;
+    FOR k := 0 TO 1 DO
+      most := k * (1 + Data.Below(r, 3 + n DIV 3));
+      IF (Unpack(n, most, most) # D.Done) OR (most # size) THEN right := FALSE
+      ELSE most := 0; WHILE (most < size) & (back[most] = plain[most]) DO INC(most) END; IF most < size THEN right := FALSE END
+      END
+    END;
+    ASSERT((Managed.Freeze(packed, n, bytes) = Managed.Ok) & (Managed.Freeze(plain, size, value) = Managed.Ok));
+    IF (Zstd.Decompress(bytes, size, whole) # Zstd.Ok) OR (whole # value) THEN right := FALSE END;
+    IF ~right THEN INC(wrong); Say("wrong: " + Name(from, i)) END
+  END;
+  Say(Text.FromInt(i) + (" files, wrong " + Text.FromInt(wrong))); ASSERT(wrong = 0)
+END Check;
+
+PROCEDURE Damage(from, folder: STRING);
+VAR i, j, k, n, m, at, was, count, size, size2, status, place, wrong: INTEGER; same: BOOLEAN;
+BEGIN
+  count := 0; wrong := 0;
+  FOR i := 0 TO Tiny + Kinds * Sizes - 1 DO
+    n := Read(Name(from, i) + ".zst", packed);
+    IF (n > 0) & (n <= 6000) THEN
+      FOR k := 1 TO 12 DO
+        at := Data.Below(r, n); IF k MOD 3 = 0 THEN at := at MOD 24 END; m := n; was := packed[at];
+        IF k MOD 4 = 0 THEN m := at
+        ELSIF k MOD 4 = 1 THEN packed[at] := Data.Below(r, 256)
+        ELSE packed[at] := ORD(BITS(was) / {Data.Below(r, 8)}) END;
+        Write(Name(folder, count) + ".zst", packed, m); status := Unpack(m, 0, size); place := D.ErrorAt(d);
+        Say(Text.FromInt(count) + (" " + Text.FromInt(status)) + (" " + Text.FromInt(place)));
+        FOR j := 0 TO size - 1 DO first[j] := back[j] END;
+        same := (Unpack(m, 1 + m DIV 5, size2) = status) & (size2 = size) & (D.ErrorAt(d) = place);
+        FOR j := 0 TO size - 1 DO IF back[j] # first[j] THEN same := FALSE END END; IF ~same THEN INC(wrong) END;
+        packed[at] := was; INC(count)
+      END
+    END
+  END;
+  ASSERT(wrong = 0)   (* in pieces as in one *)
+END Damage;
+
+(* Pack the files of `folder` whole and in pieces of any sizes. Both have to be the same, and to unpack to the file. *)
+PROCEDURE PackAll(folder, to: STRING);
+VAR i, n, m, k, most, status, total, wrong: INTEGER; bytes, value, back: BYTES; input, room: Bytes.Range; right: BOOLEAN; report: F.Report;
+BEGIN
+  FOR i := 0 TO Tiny + Kinds * Sizes - 1 DO
+    n := Read(Name(folder, i), plain); right := Managed.Freeze(plain, n, bytes) = Managed.Ok; value := Zstd.Compress(bytes); m := LEN(value); INC(total, m);
+    right := right & (Zstd.Decompress(value, n, back) = Zstd.Ok) & (back = bytes);
+    IF n > 0 THEN right := right & (Zstd.Decompress(value, n - 1, back) = Zstd.TooLarge) END;
+    k := n; IF i MOD 3 = 0 THEN k := E.Unknown END; ASSERT(E.Open(encoder, k) = E.Ok); k := 0; m := 0; most := 1 + LSL(1, Data.Below(r, 18));
+    REPEAT
+      input.start := k; input.count := Data.Below(r, most); IF input.count > n - k THEN input.count := n - k END;
+      room.start := m; room.count := Data.Below(r, most);
+      status := E.Step(encoder, plain, input, packed, room); right := right & ((status = E.NeedInput) OR (status = E.NeedOutput)); k := input.start; m := room.start
+    UNTIL (k = n) & (status = E.NeedInput);
+    REPEAT room.start := m; room.count := Data.Below(r, most) + 1; status := E.Finish(encoder, packed, room); m := room.start UNTIL status # E.NeedOutput;
+    right := right & (status = E.Done);
+    IF (i MOD 3 # 0) OR (n <= 131072) THEN right := right & (Managed.Freeze(packed, m, bytes) = Managed.Ok) & (bytes = value) END;
+    Write(Name(to, i) + ".zst", packed, m);
+    IF ~right THEN INC(wrong); Say("wrong: " + Text.FromInt(i)) END
+  END;
+  Say("packed: bytes " + Text.FromInt(total) + (", wrong " + Text.FromInt(wrong))); ASSERT(wrong = 0)
+END PackAll;
+
+PROCEDURE main(): INTEGER;
+VAR seed, at: INTEGER;
+BEGIN
+  ASSERT(Text.ParseInt(Word(Process.ArgumentCount() - 1), seed, at) = 0); Random.Seed(r, seed);
+  IF Word(0) = "make" THEN MakeAll(Word(1)) ELSIF Word(0) = "check" THEN Check(Word(1), Word(2))
+  ELSIF Word(0) = "pack" THEN PackAll(Word(1), Word(2))
+  ELSE ASSERT(Word(0) = "damage"); Damage(Word(1), Word(2)) END
+RETURN 0 END main;
+END Main.

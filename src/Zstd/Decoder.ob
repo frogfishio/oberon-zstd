@@ -1,0 +1,790 @@
+(*! Is the packed data in memory anyway? Then Zstd.Decompress is one call. Take this for data that arrives in pieces, for files larger
+    than memory, or for a program without a heap. *)
+(** Unpack Zstandard data (RFC 8878) piece by piece, without a heap.
+
+    Call Open, then Step with the packed data and with an array of your own, the window. NeedOutput says that `window[output]` holds new
+    data and that more follows, NeedInput asks for more packed data. Go on until Step returns Done. If the data ends first, call Finish,
+    which returns Done or says what is wrong. For Frames only Finish returns Done, as another frame could follow. What Step has written
+    is not verified before Done: do not act on it earlier.
+
+    The length of the window is the most memory that you allow the data to ask for. A frame says how far back it refers, its window size,
+    from 1 KB to more than a terabyte. RFC 8878 recommends 8 MiB: `window: ARRAY 8388608 + Margin OF BYTE`, as a module variable.
+    A small frame needs less: see WindowNeeded.
+
+    A Bytes.Range is a part of an array: `start` is the index of its first byte, `count` the number of bytes. *)
+MODULE Zstd.Decoder;
+IMPORT I := Zstd.Internal, Bytes, SYSTEM;
+
+CONST
+  (** Open: the stream is ready. *)
+  Ok* = I.Ok;
+  (** An unknown format, a negative limit, or a range outside its array. Nothing has changed. *)
+  InvalidRange* = I.InvalidRange;
+  (** The result would be larger than the limit. *)
+  TooLarge* = I.TooLarge;
+  (** Finish: the packed data ends too early. *)
+  Truncated* = I.Truncated;
+  (** The data is damaged, or it has another format. *)
+  Corrupt* = I.Corrupt;
+  (** The data needs a dictionary, was written by a zstd before version 0.8, or uses a bit that RFC 8878 reserves. *)
+  Unsupported* = I.Unsupported;
+  (** Frames only: the data goes on after a complete frame, but no other frame begins there. *)
+  TrailingData* = I.TrailingData;
+  (** The stream was never opened, or the window is not the array of the last Step. Nothing has changed. *)
+  InvalidState* = I.InvalidState;
+  (** Step has used all of `input`. Offer more, or call Finish if there is none. *)
+  NeedInput* = I.NeedInput;
+  (** `window[output]` is new, and there is more to come. Use it, and call Step again with the rest of `input`. *)
+  NeedOutput* = I.NeedOutput;
+  (** The stream is complete and verified. From Step, `input` starts at the first byte after it. *)
+  Done* = I.Done;
+  (** A frame needs a longer window than yours. WindowNeeded says how long. Nothing of that frame was unpacked. *)
+  WindowTooLarge* = I.WindowTooLarge;
+
+  (* The formats are over 100, so that no status or small limit is taken for one. *)
+  (** Format: exactly one frame. Skippable frames before it are skipped. *)
+  Frame* = 101;
+  (** Format: one or more frames in a row, up to the end of the data, as in a .zst file. Step never returns Done for it, so Finish has
+      to say that the data has ended. *)
+  Frames* = 102;
+
+  (** What an array for the window needs beyond the window size of the frames, in bytes: two blocks. *)
+  Margin* = 2 * I.MaxBlock;   (* LIMITS.md#fixed-by-the-standard *)
+
+  Working = -1;
+  MostWeights = 255; WeightLog = 6;   (* LIMITS.md#fixed-by-the-standard *)
+  Front = 32;   (* bytes before the block, so that a word can be loaded at each place that a damaged block may lead to *)
+
+  (* States. A zeroed Decoder is not open. *)
+  Closed = 0; Magic = 1; SkipSize = 2; Skipping = 3; Descriptor = 4; Header = 5; BlockHeader = 6; Raw = 7; Same = 8; Compressed = 9;
+  Checksum = 10; Finished = 11; Failed = 12;
+
+  (* What a table for sequences or literals holds. *)
+  Nothing = 0; Standard = 1; Own = 2; Kept = 3;   (* Kept: the standard table, but not used yet in this frame *)
+
+TYPE
+  Starts = ARRAY 5 OF INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+  Codes = ARRAY I.HuffmanCells OF UINT32;   (* for each value of the next 11 bits: the length of the code * 256 + the symbol *)
+
+  (** One stream. Open it first. It can be used again with Open and needs no closing. A copy, together with a copy of the window, goes on
+      by itself. It holds several blocks, so a module variable suits it better than a small stack. *)
+  Decoder* = RECORD
+    format, limit, state, failure, errorAt: INTEGER;
+    consumed, produced: INTEGER;                (* bytes read and written, over all frames *)
+    some: BOOLEAN;                              (* Frames: the data may end here *)
+    small: ARRAY 16 OF BYTE; held: INTEGER;     (* a header that is being read *)   (* LIMITS.md#fixed-by-the-standard *)
+    headerSize, left: INTEGER;                  (* left: bytes to skip *)
+
+    (* The frame. *)
+    checked, known, ring: BOOLEAN;              (* ring: the frame does not fit, so writing goes back to the start of the window *)
+    size, windowSize, blockMax, member: INTEGER;   (* member: bytes of this frame so far *)
+    needed, length: INTEGER;                    (* of the window: what the frame needs, what it has *)
+    at, old: INTEGER;                           (* where to write next; where the data of the last round ends *)
+    tail: INTEGER;                              (* the 8 bytes before at *)
+    hash: I.Hash;
+
+    (* The block. *)
+    last: BOOLEAN; blockSize, got: INTEGER;
+    block, literals, out: I.Room;               (* block begins at Front, out is what the block unpacks to *)
+
+    (* What stays from block to block. *)
+    r1, r2, r3: INTEGER;
+    holds, log: ARRAY 3 OF INTEGER; lengths, offsets, matches: I.Cells;   (* LIMITS.md#fixed-by-the-standard *)
+    huffman: Codes; coded: BOOLEAN              (* coded: this frame had a Huffman code *)
+  END;
+
+(** Start a stream, Frame or Frames, that may give at most `limit` bytes. InvalidRange if the format is unknown or the limit negative; then
+    `d` is unchanged. *)
+PROCEDURE Open*(VAR d: Decoder; format, limit: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (format < Frame) OR (format > Frames) OR (limit < 0) THEN status := InvalidRange
+  ELSE
+    d.format := format; d.limit := limit; d.consumed := 0; d.produced := 0; d.some := FALSE;
+    d.failure := Ok; d.errorAt := -1; d.held := 0; d.at := 0; d.needed := 0; d.length := 0;
+    d.state := Magic; status := Ok
+  END
+RETURN status
+END Open;
+
+(* Bits.
+
+   The bits of FSE and Huffman data are read from the end to the start. `pos` counts the bits that are not read yet, from the start of
+   the array. The word at pos DIV 8 - 7 holds the 56 + pos MOD 8 bits below pos as its lowest ones.
+
+   About speed. The compiler tests each index. It leaves these tests out where it can see from numbers in the program that they always
+   succeed. So the loops work on arrays of one type with a fixed length, and the procedures Word and Put begin with a test against that
+   length. The arrays reach the loops through a procedure with a single call, which the compiler builds into the caller. *)
+
+(* The 8 bytes from `at`, the first one lowest. Outside the array it is 0; that happens only for damaged data, which is refused later. *)
+PROCEDURE Word(a: I.Room; at: INTEGER): INTEGER;
+VAR w: INTEGER;
+BEGIN
+  IF (at >= 0) & (at <= LEN(a) - 8) THEN
+    w := ORD(BITS(a[at]) + BITS(LSL(a[at + 1], 8)) + BITS(LSL(a[at + 2], 16)) + BITS(LSL(a[at + 3], 24))
+             + BITS(LSL(a[at + 4], 32)) + BITS(LSL(a[at + 5], 40)) + BITS(LSL(a[at + 6], 48)) + BITS(LSL(a[at + 7], 56)))
+  ELSE w := 0
+  END
+RETURN w
+END Word;
+
+(* Write the 8 bytes of w from `at` on. The callers keep `at` inside the array. *)
+PROCEDURE Put(VAR a: I.Room; at, w: INTEGER);
+BEGIN
+  IF (at >= 0) & (at <= LEN(a) - 8) THEN   (* LIMITS.md#whole-words *)
+    a[at] := w MOD 256; a[at + 1] := ASR(w, 8) MOD 256; a[at + 2] := ASR(w, 16) MOD 256; a[at + 3] := ASR(w, 24) MOD 256;
+    a[at + 4] := ASR(w, 32) MOD 256; a[at + 5] := ASR(w, 40) MOD 256; a[at + 6] := ASR(w, 48) MOD 256; a[at + 7] := ASR(w, 56) MOD 256
+  END
+END Put;
+
+(* The n <= 32 bits from bit `shift` on. *)
+PROCEDURE Part(word, shift, n: INTEGER): INTEGER;
+RETURN ORD(BITS(ASR(word, shift)) * BITS(LSL(1, n) - 1))
+END Part;
+
+(* The place of the mark at the end of data[.. end), under which the unread bits are, or -1 without a mark. *)
+PROCEDURE EndMark(src: I.Room; start, end: INTEGER): INTEGER;
+VAR pos: INTEGER;
+BEGIN
+  pos := -1;
+  IF end > start THEN
+    IF src[end - 1] # 0 THEN pos := 8 * (end - 1) + I.Highest(src[end - 1]) END
+  END
+RETURN pos
+END EndMark;
+
+(* Read a table of shares, RFC 8878, section 4.1.1, from src[at .. end). It has at most `most` symbols and 2^maxLog states. *)
+PROCEDURE ReadCounts(src: I.Room; VAR at: INTEGER; end, most, maxLog: INTEGER;
+                     VAR counts: I.Counts; VAR symbols, log: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; pos, rest, bits, low, short, value, zeros: INTEGER;
+
+  (* The next n <= 10 bits, forward. After the end they are zero, and the test at the end refuses that. *)
+  PROCEDURE Peek(n: INTEGER): INTEGER;
+  VAR first, v: INTEGER;
+  BEGIN
+    first := pos DIV 8; v := 0;
+    IF first < end THEN v := src[first] END;
+    IF first + 1 < end THEN INC(v, src[first + 1] * 100H) END;
+    IF first + 2 < end THEN INC(v, src[first + 2] * 10000H) END
+  RETURN Part(v, pos MOD 8, n)
+  END Peek;
+
+BEGIN
+  pos := 8 * at; log := Peek(4) + 5; INC(pos, 4); symbols := 0; ok := log <= maxLog;
+  IF ok THEN
+    rest := LSL(1, log);
+    WHILE ok & (rest > 0) DO
+      (* A value from 0 to rest + 1. The lowest ones, as many as fit, take one bit less. *)
+      bits := I.Highest(rest + 1) + 1; short := LSL(1, bits) - 1 - (rest + 1);
+      value := Peek(bits); low := value MOD LSL(1, bits - 1);
+      IF low < short THEN value := low; INC(pos, bits - 1)
+      ELSE
+        INC(pos, bits);
+        IF value >= LSL(1, bits - 1) THEN DEC(value, short) END
+      END;
+      IF symbols = most THEN ok := FALSE
+      ELSE
+        counts[symbols] := value - 1; INC(symbols); DEC(rest, ABS(value - 1));
+        IF value = 1 THEN
+          REPEAT
+            zeros := Peek(2); INC(pos, 2);
+            IF symbols + zeros > most THEN ok := FALSE
+            ELSE
+              FOR value := 1 TO zeros DO counts[symbols] := 0; INC(symbols) END
+            END
+          UNTIL ~ok OR (zeros < 3)   (* LIMITS.md#fixed-by-the-standard *)
+        END
+      END
+    END;
+    at := (pos + 7) DIV 8; ok := ok & (at <= end)
+  END
+RETURN ok
+END ReadCounts;
+
+(* Read the weights of the literals that are packed with FSE in src[at .. end): RFC 8878, section 4.2.1.2. *)
+PROCEDURE ReadPackedWeights(src: I.Room; at, end: INTEGER; VAR weights: ARRAY OF BYTE; VAR n: INTEGER): BOOLEAN;
+VAR ok, more: BOOLEAN; counts: I.Counts; cells: ARRAY 64 OF INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+    symbols, log, pos, low, a, b, cell, other: INTEGER;
+
+  (* Bits before the start read as zero. *)
+  PROCEDURE Take(bits: INTEGER): INTEGER;
+  VAR k, v: INTEGER;
+  BEGIN
+    DEC(pos, bits); k := pos DIV 8; v := 0;
+    IF k >= at THEN v := src[k] END;
+    IF (k + 1 >= at) & (k + 1 < end) THEN INC(v, src[k + 1] * 100H) END
+  RETURN Part(v, pos MOD 8, bits)
+  END Take;
+
+BEGIN
+  n := 0; ok := ReadCounts(src, at, end, 256, WeightLog, counts, symbols, log);   (* LIMITS.md#fixed-by-the-standard *)
+  IF ok THEN
+    pos := EndMark(src, at, end); low := 8 * at;
+    ok := pos - low >= 2 * log;   (* LIMITS.md#fixed-by-the-standard *)
+    IF ok THEN
+      I.Build(I.Plain, counts, symbols, log, cells);
+      a := Take(log); b := Take(log); more := TRUE;
+      WHILE ok & more DO
+        cell := cells[a]; other := cells[b];
+        IF (cell DIV I.ValueAt > I.HuffmanBits) OR (n >= MostWeights) THEN ok := FALSE
+        ELSE
+          weights[n] := cell DIV I.ValueAt; INC(n);
+          a := b; b := cell DIV I.StateAt MOD 1024 + Take(cell MOD 16);
+          IF pos < low THEN   (* no bits for another state: the other one has the last weight *)
+            more := FALSE;
+            IF (other DIV I.ValueAt > I.HuffmanBits) OR (n >= MostWeights) THEN ok := FALSE
+            ELSE weights[n] := other DIV I.ValueAt; INC(n)
+            END
+          END
+        END
+      END
+    END
+  END
+RETURN ok
+END ReadPackedWeights;
+
+(* Read the description of a Huffman code from src[at .. end) and build its table: RFC 8878, section 4.2.1. *)
+PROCEDURE ReadHuffman(src: I.Room; VAR at: INTEGER; end: INTEGER; VAR codes: Codes): BOOLEAN;
+VAR ok: BOOLEAN; weights: ARRAY 256 OF BYTE; first: ARRAY I.HuffmanBits + 2 OF INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+    head, n, sum, rest, i, j, w, cell, bits: INTEGER;
+BEGIN
+  ok := at < end;
+  IF ok THEN
+    head := src[at]; INC(at);
+    IF head < 128 THEN   (* LIMITS.md#fixed-by-the-standard *)
+      ok := head <= end - at;
+      IF ok THEN ok := ReadPackedWeights(src, at, at + head, weights, n); INC(at, head) END
+    ELSE
+      n := head - 127; ok := (n + 1) DIV 2 <= end - at;   (* LIMITS.md#fixed-by-the-standard *)
+      IF ok THEN
+        FOR i := 0 TO n - 1 DO
+          IF ODD(i) THEN w := src[at + i DIV 2] MOD 16 ELSE w := src[at + i DIV 2] DIV 16 END;
+          weights[i] := w; IF w > I.HuffmanBits THEN ok := FALSE END
+        END;
+        INC(at, (n + 1) DIV 2)
+      END
+    END
+  END;
+  IF ok THEN
+    sum := 0;
+    FOR i := 0 TO n - 1 DO IF weights[i] > 0 THEN INC(sum, LSL(1, weights[i] - 1)) END END;
+    ok := sum > 0;
+    IF ok THEN
+      (* The last weight is not written. It fills the sum up to a power of two. *)
+      bits := I.Highest(sum) + 1; rest := LSL(1, bits) - sum; w := I.Highest(rest) + 1;
+      ok := (bits <= I.HuffmanBits) & (LSL(1, w - 1) = rest);
+      IF ok THEN
+        weights[n] := w; INC(n);
+        FOR i := 0 TO n - 1 DO IF weights[i] > 0 THEN INC(first[weights[i] + 1], LSL(1, weights[i] - 1)) END END;
+        ok := first[2] > 0;   (* otherwise no code is as long as the weights say *)
+        FOR i := 2 TO bits + 1 DO INC(first[i], first[i - 1]) END;
+        FOR i := 1 TO bits DO first[i] := LSL(first[i], I.HuffmanBits - bits) END;
+        FOR i := 0 TO n - 1 DO
+          w := weights[i];
+          IF w > 0 THEN
+            (* A code of n bits fills 2^(11-n) cells. *)
+            cell := (bits + 1 - w) * 256 + i; rest := first[w]; sum := rest + LSL(1, w - 1 + I.HuffmanBits - bits);
+            first[w] := sum;
+            FOR j := rest TO sum - 1 DO codes[j] := cell END
+          END
+        END
+      END
+    END
+  END
+RETURN ok
+END ReadHuffman;
+
+(* Unpack n literals to dst from 1 or 4 streams of bits. Stream k is in src[start[k] .. start[k + 1]). Its bits have to end with its
+   last literal. *)
+PROCEDURE ReadStreams(src: I.Room; start: Starts; streams, n: INTEGER; codes: Codes; VAR dst: I.Room): BOOLEAN;
+VAR pos, to, stop: ARRAY 4 OF INTEGER; k, part, i, j, cell, p, w, l, p0, p1, p2, p3, w0, w1, w2, w3, l0, l1, l2, l3: INTEGER; ok: BOOLEAN;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  ok := TRUE; part := n; IF streams = 4 THEN part := (n + 3) DIV 4 END;
+  FOR k := 0 TO streams - 1 DO
+    pos[k] := EndMark(src, start[k], start[k + 1]); to[k] := k * part; stop[k] := (k + 1) * part;
+    IF pos[k] < 0 THEN ok := FALSE END
+  END;
+  stop[streams - 1] := n;
+  IF ok & (streams = 4) THEN
+    (* Four at a time, 5 literals from each: 5 codes have at most 55 bits. The last stream has the fewest. *)
+    p0 := pos[0]; p1 := pos[1]; p2 := pos[2]; p3 := pos[3]; i := 0; part := stop[3] - to[3] - 5;
+    WHILE (i <= part) & (p0 >= 64) & (p1 >= 64) & (p2 >= 64) & (p3 >= 64) DO   (* LIMITS.md#whole-words *)
+      w0 := Word(src, p0 DIV 8 - 7); l0 := 45 + p0 MOD 8; w1 := Word(src, p1 DIV 8 - 7); l1 := 45 + p1 MOD 8;
+      w2 := Word(src, p2 DIV 8 - 7); l2 := 45 + p2 MOD 8; w3 := Word(src, p3 DIV 8 - 7); l3 := 45 + p3 MOD 8;
+      DEC(p0, l0); DEC(p1, l1); DEC(p2, l2); DEC(p3, l3);
+      FOR j := i TO i + 4 DO
+        cell := codes[ASR(w0, l0) MOD I.HuffmanCells]; dst[j] := cell MOD 256; DEC(l0, cell DIV 256);
+        cell := codes[ASR(w1, l1) MOD I.HuffmanCells]; dst[to[1] + j] := cell MOD 256; DEC(l1, cell DIV 256);
+        cell := codes[ASR(w2, l2) MOD I.HuffmanCells]; dst[to[2] + j] := cell MOD 256; DEC(l2, cell DIV 256);
+        cell := codes[ASR(w3, l3) MOD I.HuffmanCells]; dst[to[3] + j] := cell MOD 256; DEC(l3, cell DIV 256)
+      END;
+      INC(p0, l0); INC(p1, l1); INC(p2, l2); INC(p3, l3); INC(i, 5)
+    END;
+    pos[0] := p0; pos[1] := p1; pos[2] := p2; pos[3] := p3; FOR k := 0 TO 3 DO INC(to[k], i) END   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+  k := 0;
+  WHILE ok & (k < streams) DO
+    p := pos[k]; i := to[k];
+    WHILE (i < stop[k]) & (p >= 64) DO   (* LIMITS.md#whole-words *)
+      w := Word(src, p DIV 8 - 7); l := 45 + p MOD 8; DEC(p, l); j := i + 5; IF j > stop[k] THEN j := stop[k] END;
+      WHILE i < j DO cell := codes[ASR(w, l) MOD I.HuffmanCells]; dst[i] := cell MOD 256; DEC(l, cell DIV 256); INC(i) END;
+      INC(p, l)
+    END;
+    ok := p = 8 * start[k]; INC(k)   (* no stream begins before Front, so a place under 64 is wrong *)
+  END
+RETURN ok
+END ReadStreams;
+
+(* Read `count` sequences from the bits in src[start .. end) and carry them out: copy literals, then repeat earlier data. The block goes
+   to out, at most `room` bytes. What came before it is in the window. The result is a status, and `written` the number of bytes. *)
+PROCEDURE RunSequences(VAR d: Decoder; src: I.Room; start, end, count: INTEGER; lengths, offsets, matches: I.Cells;
+                       literals: I.Room; literalEnd: INTEGER; window: ARRAY OF BYTE;
+                       VAR out: I.Room; room, over: INTEGER; VAR written: INTEGER): INTEGER;
+VAR status, pos, low, word, left, a, b, c, x, y, z, bits: INTEGER;
+    length, offset, match, r1, r2, r3, at, reach, before, old, literal, from, i, k: INTEGER;
+BEGIN
+  status := Ok; pos := EndMark(src, start, end); low := 8 * start; at := 0; literal := 0;
+  r1 := d.r1; r2 := d.r2; r3 := d.r3; reach := d.windowSize; before := d.at; old := d.old;
+  bits := d.log[I.Lengths] + d.log[I.Offsets] + d.log[I.Matches];
+  IF pos - bits < low THEN status := Corrupt
+  ELSE
+    word := Word(src, pos DIV 8 - 7); left := 56 + pos MOD 8; DEC(pos, bits);
+    DEC(left, d.log[I.Lengths]); a := Part(word, left, d.log[I.Lengths]);
+    DEC(left, d.log[I.Offsets]); b := Part(word, left, d.log[I.Offsets]);
+    DEC(left, d.log[I.Matches]); c := Part(word, left, d.log[I.Matches]);
+    i := count;
+    REPEAT
+      x := lengths[a MOD I.MostStates]; y := offsets[b MOD I.MostStates]; z := matches[c MOD I.MostStates];
+      word := Word(src, pos DIV 8 - 7); left := 56 + pos MOD 8;
+      bits := y DIV I.ExtraAt MOD 32; DEC(left, bits); DEC(pos, bits); offset := y DIV I.ValueAt + Part(word, left, bits);
+      IF bits > 24 THEN word := Word(src, pos DIV 8 - 7); left := 56 + pos MOD 8 END;   (* the other two take up to 32 bits *)   (* LIMITS.md#whole-words *)
+      bits := z DIV I.ExtraAt MOD 32; DEC(left, bits); DEC(pos, bits); match := z DIV I.ValueAt + Part(word, left, bits);
+      bits := x DIV I.ExtraAt MOD 32; DEC(left, bits); DEC(pos, bits); length := x DIV I.ValueAt + Part(word, left, bits);
+      DEC(i);
+      IF i > 0 THEN
+        IF left < 26 THEN word := Word(src, pos DIV 8 - 7); left := 56 + pos MOD 8 END;   (* three states take up to 26 bits *)   (* LIMITS.md#whole-words *)
+        bits := x MOD 16; DEC(left, bits); DEC(pos, bits); a := x DIV I.StateAt MOD 1024 + Part(word, left, bits);
+        bits := z MOD 16; DEC(left, bits); DEC(pos, bits); c := z DIV I.StateAt MOD 1024 + Part(word, left, bits);
+        bits := y MOD 16; DEC(left, bits); DEC(pos, bits); b := y DIV I.StateAt MOD 1024 + Part(word, left, bits)
+      END;
+
+      (* RFC 8878, section 3.1.1.5: 1 to 3 repeat an earlier offset. *)
+      IF offset > 3 THEN DEC(offset, 3); r3 := r2; r2 := r1; r1 := offset
+      ELSE
+        IF length = 0 THEN INC(offset) END;
+        IF offset = 1 THEN offset := r1
+        ELSIF offset = 2 THEN offset := r2; r2 := r1; r1 := offset
+        ELSE
+          IF offset = 3 THEN offset := r3 ELSE offset := r1 - 1 END;
+          r3 := r2; r2 := r1; r1 := offset
+        END
+      END;
+
+      IF (pos < low) OR (length > literalEnd - literal) OR (offset > reach) OR (offset <= 0) THEN status := Corrupt
+      ELSIF length + match > room - at THEN status := over
+      ELSE
+        (* Copies go in steps of 8 bytes and may write up to 7 bytes too many, which the next copy replaces. *)
+        k := 0; WHILE k < length DO Put(out, at + k, Word(literals, literal + k)); INC(k, 8) END;
+        INC(literal, length); INC(at, length); from := at - offset;
+        IF from < 0 THEN   (* it begins before this block, in the window *)
+          INC(from, before);
+          IF from < 0 THEN   (* or even in its last round *)
+            IF old = 0 THEN status := Corrupt; match := 0
+            ELSE
+              INC(from, old);
+              IF from < old THEN
+                k := old - from; IF k > match THEN k := match END; I.Fetch(window, from, out, at, k); INC(at, k); INC(from, k); DEC(match, k)
+              END;
+              from := 0
+            END
+          END;
+          IF from < before THEN
+            k := before - from; IF k > match THEN k := match END; I.Fetch(window, from, out, at, k); INC(at, k); INC(from, k); DEC(match, k)
+          END;
+          from := at - offset
+        END;
+        IF match > 0 THEN
+          k := 0;
+          IF offset < 8 THEN   (* first repeat it one by one, until 8 bytes or more lie between *)   (* LIMITS.md#whole-words *)
+            WHILE (k < match) & (k + offset < 16) DO out[at + k] := out[from + k]; INC(k) END;   (* LIMITS.md#whole-words *)
+            DEC(from, k DIV offset * offset)
+          END;
+          WHILE k < match DO Put(out, at + k, Word(out, from + k)); INC(k, 8) END;
+          INC(at, match)
+        END
+      END
+    UNTIL (i = 0) OR (status # Ok);
+    IF status = Ok THEN
+      IF pos # low THEN status := Corrupt
+      ELSIF literalEnd - literal > room - at THEN status := over
+      ELSE
+        length := literalEnd - literal; k := 0;
+        WHILE k < length DO Put(out, at + k, Word(literals, literal + k)); INC(k, 8) END; INC(at, length)
+      END
+    END
+  END;
+  d.r1 := r1; d.r2 := r2; d.r3 := r3; written := at
+RETURN status
+END RunSequences;
+
+(* Make the table of one of the three codes ready: RFC 8878, section 3.1.1.3.2.1. *)
+PROCEDURE ReadTable(src: I.Room; VAR at: INTEGER; end, mode, kind, symbols, maxLog: INTEGER;
+                    VAR holds, log: INTEGER; VAR cells: I.Cells): BOOLEAN;
+VAR ok: BOOLEAN; counts: I.Counts; n, bits: INTEGER;
+BEGIN
+  ok := TRUE;
+  IF mode = 0 THEN
+    IF (holds # Standard) & (holds # Kept) THEN cells := I.standard[kind]; log := I.standardLog[kind] END;
+    holds := Standard
+  ELSIF mode = 1 THEN
+    ok := at < end;
+    IF ok THEN
+      n := src[at]; INC(at); ok := n < symbols;
+      IF ok THEN cells[0] := I.Meaning(kind, n); log := 0; holds := Own END
+    END
+  ELSIF mode = 2 THEN
+    ok := ReadCounts(src, at, end, symbols, maxLog, counts, n, bits);
+    IF ok THEN I.Build(kind, counts, n, bits, cells); log := bits; holds := Own END
+  ELSE ok := (holds = Standard) OR (holds = Own)
+  END
+RETURN ok
+END ReadTable;
+
+(* Copy n bytes between arrays of the fixed length. It may write up to 7 bytes more. *)
+PROCEDURE Copy(src: I.Room; from: INTEGER; VAR dst: I.Room; to, n: INTEGER);
+VAR k: INTEGER;
+BEGIN k := 0; WHILE k < n DO Put(dst, to + k, Word(src, from + k)); INC(k, 8) END
+END Copy;
+
+PROCEDURE Fill(VAR dst: I.Room; n, byte: INTEGER);
+VAR k, w: INTEGER;
+BEGIN
+  w := byte + LSL(byte, 8); w := w + LSL(w, 16); w := ORD(BITS(w) + BITS(LSL(w, 32)));
+  k := 0; WHILE k < n DO Put(dst, k, w); INC(k, 8) END
+END Fill;
+
+(* The 8 bytes before `at`, to notice another window. *)
+PROCEDURE Tail(window: ARRAY OF BYTE; at: INTEGER): INTEGER;
+VAR i, w: INTEGER;
+BEGIN w := 0; FOR i := at - 8 TO at - 1 DO w := LSL(w, 8) + window[i] END
+RETURN w
+END Tail;
+
+(* Unpack the compressed block src[at .. end) to d.out, which holds `written` bytes then. *)
+PROCEDURE RunBlock(VAR d: Decoder; src: I.Room; at, end: INTEGER; window: ARRAY OF BYTE; room, over: INTEGER; VAR written: INTEGER): INTEGER;
+VAR status, kind, format, n, packed, streams, head, i, size, count, modes: INTEGER; start: Starts;
+
+  PROCEDURE Byte(i: INTEGER): INTEGER;
+  VAR b: INTEGER;
+  BEGIN b := 0; IF at + i < end THEN b := src[at + i] END
+  RETURN b
+  END Byte;
+
+BEGIN
+  status := Ok; written := 0; n := 0; streams := 1;
+  kind := Byte(0) MOD 4; format := Byte(0) DIV 4 MOD 4;
+
+  (* The literals: RFC 8878, section 3.1.1.3.1. *)
+  IF kind < 2 THEN
+    IF ~ODD(format) THEN head := 1; n := Byte(0) DIV 8
+    ELSIF format = 1 THEN head := 2; n := Byte(0) DIV 16 + Byte(1) * 16   (* LIMITS.md#fixed-by-the-standard *)
+    ELSE head := 3; n := Byte(0) DIV 16 + Byte(1) * 16 + Byte(2) * 4096   (* LIMITS.md#fixed-by-the-standard *)
+    END;
+    IF kind = 0 THEN packed := n ELSE packed := 1 END
+  ELSE
+    size := Byte(0) + Byte(1) * 100H + Byte(2) * 10000H + Byte(3) * 1000000H + Byte(4) * 100000000H;
+    IF format < 2 THEN head := 3; n := size DIV 16 MOD 1024; packed := size DIV 4000H MOD 1024   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF format = 2 THEN head := 4; n := size DIV 16 MOD 4000H; packed := size DIV 40000H MOD 4000H   (* LIMITS.md#fixed-by-the-standard *)
+    ELSE head := 5; n := size DIV 16 MOD 40000H; packed := size DIV 400000H MOD 40000H   (* LIMITS.md#fixed-by-the-standard *)
+    END;
+    IF format > 0 THEN streams := 4 END
+  END;
+  IF (head > end - at) OR (packed > end - at - head) OR (n > d.blockMax) THEN status := Corrupt
+  ELSIF n > room THEN status := over
+  ELSE
+    INC(at, head); size := at + packed;   (* the end of the literals *)
+    IF kind = 0 THEN Copy(src, at, d.literals, 0, n)
+    ELSIF kind = 1 THEN Fill(d.literals, n, src[at])
+    ELSE
+      IF kind = 2 THEN d.coded := ReadHuffman(src, at, size, d.huffman) END;
+      IF ~d.coded THEN status := Corrupt
+      ELSE
+        start[0] := at; start[streams] := size;
+        IF streams = 4 THEN
+          IF (size - at < 6) OR (n < 6) THEN status := Corrupt   (* LIMITS.md#fixed-by-the-standard *)
+          ELSE
+            start[0] := at + 6;
+            FOR i := 0 TO 2 DO start[i + 1] := start[i] + src[at + 2 * i] + src[at + 2 * i + 1] * 100H END;   (* LIMITS.md#fixed-by-the-standard *)
+            IF start[3] > size THEN status := Corrupt END
+          END
+        END;
+        IF status = Ok THEN
+          IF ~ReadStreams(src, start, streams, n, d.huffman, d.literals) THEN status := Corrupt END
+        END
+      END
+    END;
+    at := size
+  END;
+
+  (* The sequences: RFC 8878, section 3.1.1.3.2. *)
+  IF status = Ok THEN
+    count := Byte(0); head := 1;
+    IF count >= 128 THEN   (* LIMITS.md#fixed-by-the-standard *)
+      IF count = 255 THEN count := Byte(1) + Byte(2) * 100H + 7F00H; head := 3   (* LIMITS.md#fixed-by-the-standard *)
+      ELSE count := (count - 128) * 100H + Byte(1); head := 2   (* LIMITS.md#fixed-by-the-standard *)
+      END
+    END;
+    IF head > end - at THEN status := Corrupt
+    ELSIF count = 0 THEN
+      IF at + head # end THEN status := Corrupt
+      ELSE Copy(d.literals, 0, d.out, 0, n); written := n
+      END
+    ELSE
+      INC(at, head); modes := Byte(0); INC(at);
+      IF (at > end) OR (modes MOD 4 # 0)
+         OR ~ReadTable(src, at, end, modes DIV 64, I.Lengths, I.LengthCodes, 9, d.holds[I.Lengths], d.log[I.Lengths], d.lengths)   (* LIMITS.md#fixed-by-the-standard *)
+         OR ~ReadTable(src, at, end, modes DIV 16 MOD 4, I.Offsets, I.OffsetCodes, 8, d.holds[I.Offsets], d.log[I.Offsets], d.offsets)   (* LIMITS.md#fixed-by-the-standard *)
+         OR ~ReadTable(src, at, end, modes DIV 4 MOD 4, I.Matches, I.MatchCodes, 9, d.holds[I.Matches], d.log[I.Matches], d.matches)   (* LIMITS.md#fixed-by-the-standard *)
+      THEN status := Corrupt
+      ELSE
+        status := RunSequences(d, src, at, end, count, d.lengths, d.offsets, d.matches, d.literals, n, window,
+                               d.out, room, over, written)
+      END
+    END
+  END
+RETURN status
+END RunBlock;
+
+(** Unpack from `src[input]` into the window, and move `input` past what was used. Whatever the status is, `window[output]` holds the new
+    bytes of this call, often none. The next call may write over them.
+
+    The window belongs to the stream until Done: pass the same array to each call and do not change it. With another array, or a
+    changed one, the result can be wrong without a sign. Only another length, or another end of the data so far, is noticed:
+    InvalidState. `src` must be another array, and `input` and `output` two variables.
+
+    NeedInput, NeedOutput and Done say what comes next. InvalidRange and InvalidState change nothing. Any other status is a failure,
+    and every later call returns it until Open. *)
+PROCEDURE Step*(VAR d: Decoder; src: ARRAY OF BYTE; VAR input: Bytes.Range;
+                VAR window: ARRAY OF BYTE; VAR output: Bytes.Range): INTEGER;
+VAR status: INTEGER; from, new: Bytes.Range;
+
+  PROCEDURE Fail(why: INTEGER);
+  BEGIN status := why; d.failure := why; d.errorAt := d.consumed - 1; d.state := Failed
+  END Fail;
+
+  (* Gather a header of n bytes in d.small. *)
+  PROCEDURE Gather(n: INTEGER): BOOLEAN;
+  BEGIN
+    WHILE (d.held < n) & (from.count > 0) DO
+      d.small[d.held] := src[from.start]; INC(d.held); INC(from.start); DEC(from.count); INC(d.consumed)
+    END;
+    IF d.held < n THEN status := NeedInput END
+  RETURN d.held >= n
+  END Gather;
+
+  PROCEDURE Number(at, n: INTEGER): INTEGER;
+  VAR v, i: INTEGER;
+  BEGIN v := 0; FOR i := at + n - 1 TO at BY -1 DO v := LSL(v, 8) + d.small[i] END
+  RETURN v
+  END Number;
+
+  PROCEDURE Go(state: INTEGER);
+  BEGIN d.state := state; d.held := 0
+  END Go;
+
+  (* The first four bytes, one by one, so that a wrong one is refused at its place. *)
+  PROCEDURE ReadMagic;
+  VAR a, b: INTEGER; right: BOOLEAN;
+  BEGIN
+    IF Gather(d.held + 1) THEN
+      a := d.small[0]; b := d.small[d.held - 1];
+      IF d.held = 1 THEN right := (a = 28H) OR (a DIV 16 = 5) OR (a = 1EH) OR (a >= 22H) & (a <= 27H)   (* the last ones: before 0.8 *)
+      ELSIF a DIV 16 = 5 THEN right := b = ORD(d.held = 2) * 2AH + ORD(d.held = 3) * 4DH + ORD(d.held = 4) * 18H
+      ELSE right := b = ORD(d.held = 2) * 0B5H + ORD(d.held = 3) * 2FH + ORD(d.held = 4) * 0FDH
+      END;
+      IF ~right THEN
+        IF d.some THEN Fail(TrailingData) ELSE Fail(Corrupt) END
+      ELSIF d.held = 4 THEN
+        IF a DIV 16 = 5 THEN Go(SkipSize) ELSIF a = 28H THEN Go(Descriptor) ELSE Fail(Unsupported) END
+      END
+    END
+  END ReadMagic;
+
+  PROCEDURE EndFrame;
+  BEGIN
+    d.at := 0;
+    IF d.format = Frame THEN Go(Finished) ELSE d.some := TRUE; Go(Magic) END
+  END EndFrame;
+
+  PROCEDURE Skip;
+  VAR n: INTEGER;
+  BEGIN
+    n := d.left; IF n > from.count THEN n := from.count END;
+    INC(from.start, n); DEC(from.count, n); INC(d.consumed, n); DEC(d.left, n);
+    IF d.left > 0 THEN status := NeedInput ELSE d.some := d.format = Frames; Go(Magic) END
+  END Skip;
+
+  (* RFC 8878, section 3.1.1.1. The first byte says how many follow. It stays in small[0]. *)
+  PROCEDURE ReadDescriptor;
+  VAR b: INTEGER;
+  BEGIN
+    IF Gather(1) THEN
+      b := d.small[0];
+      IF 3 IN BITS(b) THEN Fail(Unsupported)
+      ELSE
+        d.headerSize := 1 + ORD(~(5 IN BITS(b))) + LSL(1, b MOD 4) DIV 2 + ORD(b >= 64) * LSL(1, b DIV 64) + ORD((b < 64) & (5 IN BITS(b)));   (* LIMITS.md#fixed-by-the-standard *)
+        d.state := Header
+      END
+    END
+  END ReadDescriptor;
+
+  PROCEDURE ReadHeader;
+  VAR b, at, n, id, rest, kind: INTEGER;
+  BEGIN
+    IF Gather(d.headerSize) THEN
+      b := d.small[0]; at := 1; d.checked := 2 IN BITS(b); d.windowSize := 0;
+      IF ~(5 IN BITS(b)) THEN
+        d.windowSize := LSL(1, 10 + d.small[1] DIV 8); INC(d.windowSize, d.windowSize DIV 8 * (d.small[1] MOD 8)); INC(at)
+      END;
+      n := LSL(1, b MOD 4) DIV 2; id := Number(at, n); INC(at, n);
+      n := d.headerSize - at; d.known := n > 0; d.size := Number(at, n);
+      IF n = 2 THEN INC(d.size, 256) END;
+      IF 5 IN BITS(b) THEN d.windowSize := d.size END;
+      rest := d.limit - d.produced;
+      IF id # 0 THEN Fail(Unsupported)
+      ELSIF d.known & ((d.size < 0) OR (d.size > rest)) THEN Fail(TooLarge)   (* below 0: 2^63 and more *)
+      ELSE
+        d.blockMax := d.windowSize; IF d.blockMax > I.MaxBlock THEN d.blockMax := I.MaxBlock END;
+        IF d.known THEN rest := d.size END;
+        d.needed := d.windowSize + 2 * d.blockMax; d.ring := d.needed < rest;
+        IF ~d.ring THEN d.needed := rest END;
+        IF d.needed > LEN(window) THEN Fail(WindowTooLarge)
+        ELSE
+          d.member := 0; d.at := 0; d.old := 0; d.r1 := 1; d.r2 := 4; d.r3 := 8; d.coded := FALSE;
+          FOR kind := 0 TO 2 DO   (* LIMITS.md#fixed-by-the-standard *)
+            IF d.holds[kind] = Standard THEN d.holds[kind] := Kept ELSIF d.holds[kind] = Own THEN d.holds[kind] := Nothing END
+          END;
+          I.ResetHash(d.hash); Go(BlockHeader)
+        END
+      END
+    END
+  END ReadHeader;
+
+  (* How much the next block may write, and what it means if it wants more. *)
+  PROCEDURE Allowed(VAR room, over: INTEGER);
+  BEGIN
+    room := d.blockMax; over := Corrupt;
+    IF d.known & (d.size - d.member < room) THEN room := d.size - d.member END;
+    IF d.limit - d.produced < room THEN room := d.limit - d.produced; over := TooLarge END
+  END Allowed;
+
+  PROCEDURE EndBlock(n: INTEGER);
+  BEGIN
+    IF n > 0 THEN
+      new.start := d.at; new.count := n;   (* there was none, see ReadBlockHeader *)
+      I.Deliver(d.out, 0, window, d.at, n);
+      IF d.checked THEN I.UpdateHash(d.hash, d.out, n) END;
+      INC(d.at, n); INC(d.member, n); INC(d.produced, n);
+      IF d.at >= 8 THEN d.tail := Tail(window, d.at) END   (* LIMITS.md#whole-words *)
+    END;
+    IF ~d.last THEN Go(BlockHeader)
+    ELSIF d.known & (d.member # d.size) THEN Fail(Corrupt)
+    ELSIF d.checked THEN Go(Checksum)
+    ELSE EndFrame
+    END
+  END EndBlock;
+
+  PROCEDURE ReadBlockHeader;
+  VAR head, kind, room, over: INTEGER;
+  BEGIN
+    IF new.count > 0 THEN status := NeedOutput
+    ELSIF Gather(3) THEN   (* LIMITS.md#fixed-by-the-standard *)
+      head := Number(0, 3); d.last := ODD(head); kind := head DIV 2 MOD 4; d.blockSize := head DIV 8; d.got := 0;
+      Allowed(room, over);
+      IF (kind = 3) OR (d.blockSize > d.blockMax) OR (kind = 2) & (d.blockSize = 0) THEN Fail(Corrupt)
+      ELSIF (kind < 2) & (d.blockSize > room) THEN Fail(over)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSE
+        IF d.ring & (d.at + d.blockMax > LEN(window)) THEN d.old := d.at; d.at := 0 END;
+        Go(Raw + kind)
+      END
+    END
+  END ReadBlockHeader;
+
+  PROCEDURE ReadRaw;
+  VAR n: INTEGER;
+  BEGIN
+    n := d.blockSize - d.got; IF n > from.count THEN n := from.count END;
+    I.Fetch(src, from.start, d.out, d.got, n);
+    INC(from.start, n); DEC(from.count, n); INC(d.consumed, n); INC(d.got, n);
+    IF d.got = d.blockSize THEN EndBlock(d.got) ELSE status := NeedInput END
+  END ReadRaw;
+
+  PROCEDURE ReadCompressed;
+  VAR n, room, over, written, why: INTEGER;
+  BEGIN
+    n := d.blockSize - d.got; IF n > from.count THEN n := from.count END;
+    I.Fetch(src, from.start, d.block, Front + d.got, n);
+    INC(from.start, n); DEC(from.count, n); INC(d.consumed, n); INC(d.got, n);
+    IF d.got < d.blockSize THEN status := NeedInput
+    ELSE
+      Allowed(room, over); why := RunBlock(d, d.block, Front, Front + d.blockSize, window, room, over, written);
+      IF why = Ok THEN EndBlock(written) ELSE Fail(why) END
+    END
+  END ReadCompressed;
+
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), input.start, input.count) THEN status := InvalidRange
+  ELSIF (d.state = Closed) OR (d.length # 0) & (d.length # LEN(window)) THEN status := InvalidState
+  ELSIF (d.at >= 8) & (Tail(window, d.at) # d.tail) THEN status := InvalidState   (* LIMITS.md#whole-words *)
+  ELSE
+    d.length := LEN(window); from := input; new.start := 0; new.count := 0; status := Working;
+    WHILE status = Working DO
+      CASE d.state OF
+        Magic: ReadMagic
+      | SkipSize: IF Gather(4) THEN d.left := Number(0, 4); Go(Skipping) END   (* LIMITS.md#fixed-by-the-standard *)
+      | Skipping: Skip
+      | Descriptor: ReadDescriptor
+      | Header: ReadHeader
+      | BlockHeader: ReadBlockHeader
+      | Raw: ReadRaw
+      | Same: IF Gather(1) THEN Fill(d.out, d.blockSize, d.small[0]); EndBlock(d.blockSize) END
+      | Compressed: ReadCompressed
+      | Checksum: IF Gather(4) THEN IF Number(0, 4) # I.HashValue(d.hash) THEN Fail(Corrupt) ELSE EndFrame END END   (* LIMITS.md#fixed-by-the-standard *)
+      | Finished: status := Done
+      | Failed: status := d.failure
+      END
+    END;
+    input := from; output := new
+  END
+RETURN status
+END Step;
+
+(** Say that there is no more data. Done: the whole stream was read and verified. Truncated: the end is missing. After a failure it
+    returns that failure. *)
+PROCEDURE Finish*(VAR d: Decoder): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF d.state = Closed THEN status := InvalidState
+  ELSIF d.state = Failed THEN status := d.failure
+  ELSIF (d.state = Finished) OR (d.state = Magic) & d.some & (d.held = 0) THEN d.state := Finished; status := Done
+  ELSE status := Truncated; d.failure := status; d.errorAt := d.consumed; d.state := Failed
+  END
+RETURN status
+END Finish;
+
+(** The place of a failure, counted from 0 over all data so far. For Truncated it is the first byte that is missing, so the number of
+    bytes read. For every other failure it is the last byte that was read: a block is read as a whole, so for a damaged one that is its
+    end. If nothing has failed it is -1. *)
+PROCEDURE ErrorAt*(d: Decoder): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  IF d.state = Failed THEN at := d.errorAt ELSE at := -1 END
+RETURN at
+END ErrorAt;
+
+(** How long the window has to be for the newest frame, in bytes. After WindowTooLarge it is more than the length of yours. It is the window
+    size of the frame and two blocks, or the whole content or the limit if that is less. Before the first frame it is 0. *)
+PROCEDURE WindowNeeded*(d: Decoder): INTEGER;
+RETURN d.needed
+END WindowNeeded;
+END Zstd.Decoder.

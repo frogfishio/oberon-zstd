@@ -1,0 +1,261 @@
+(** Internal: the two codes that Zstd.Encoder writes with, FSE and Huffman. This module may change in any version. *)
+MODULE Zstd.Codes;
+IMPORT I := Zstd.Internal;
+
+CONST
+  (* LIMITS.md#fixed-by-the-standard *)
+  Symbols* = 256;
+  Most* = 32511;                         (* sequences of a block: with more, their number would take 3 bytes *)   (* LIMITS.md#parts-of-a-block *)
+  Enough* = I.MaxBlock - 1024;           (* a packed block with more is not worth it; the descriptions of tables fit behind that *)   (* LIMITS.md#parts-of-a-block *)
+  WeightLog = 6; Weights = 13;
+  Direct = 128;                          (* so many weights can be written without a code of their own *)   (* LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+  (* Bits that are written upwards, the lowest first. They are read from the end. *)
+  Writer = RECORD at, bits, count: INTEGER END;
+
+  (** One number for each sequence of a block. *)
+  Column* = ARRAY Most OF UINT32;
+
+  (** An FSE code to write with. *)
+  Table* = RECORD
+    log*: INTEGER;
+    shares*: I.Counts;                   (* of 2^log *)
+    first: I.Counts;                     (* where the cells of a symbol begin in cells *)
+    cells: ARRAY I.MostStates OF INTEGER (* the states of each symbol, upwards *)
+  END;
+
+  (** A Huffman code to write with. *)
+  Code* = RECORD longest*: INTEGER; last*: INTEGER; length*, word*: ARRAY Symbols OF INTEGER END;
+
+(* Begin to write at `at`. *)
+PROCEDURE Begin(VAR w: Writer; at: INTEGER);
+BEGIN w.at := at; w.bits := 0; w.count := 0
+END Begin;
+
+(* Store the whole bytes among the bits. It writes 8 bytes, and those that do not count yet are written again later. The test makes the
+   compiler leave out those for each index, see Zstd.Decoder. *)
+PROCEDURE Flush(VAR out: I.Room; VAR at, bits, count: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  IF (at >= 0) & (at <= LEN(out) - 8) THEN   (* LIMITS.md#whole-words *)
+    out[at] := bits MOD 256; out[at + 1] := ASR(bits, 8) MOD 256; out[at + 2] := ASR(bits, 16) MOD 256; out[at + 3] := ASR(bits, 24) MOD 256;
+    out[at + 4] := ASR(bits, 32) MOD 256; out[at + 5] := ASR(bits, 40) MOD 256; out[at + 6] := ASR(bits, 48) MOD 256; out[at + 7] := ASR(bits, 56) MOD 256
+  ELSE ASSERT(FALSE)
+  END;
+  n := count DIV 8; INC(at, n); bits := ASR(bits, 8 * n); count := count MOD 8
+END Flush;
+
+(* The lowest n <= 32 bits of value. *)
+PROCEDURE Put(VAR w: Writer; VAR out: I.Room; value, n: INTEGER);
+BEGIN
+  w.bits := ORD(BITS(w.bits) + BITS(LSL(ORD(BITS(value) * BITS(LSL(1, n) - 1)), w.count))); INC(w.count, n); Flush(out, w.at, w.bits, w.count)
+END Put;
+
+(* The mark after the last bit, and the rest of its byte. *)
+PROCEDURE Close(VAR w: Writer; VAR out: I.Room);
+BEGIN Put(w, out, 1, 1); IF w.count > 0 THEN out[w.at] := w.bits; INC(w.at); w.bits := 0; w.count := 0 END
+END Close;
+
+(** Make shares of 2^log out of counts, which add up to total > 0. Each symbol that occurs gets at least one, so there may be at most
+    2^log of them. *)
+PROCEDURE Share*(counts: I.Counts; symbols, total, log: INTEGER; VAR shares: I.Counts);
+VAR s, rest, most: INTEGER;
+BEGIN
+  rest := LSL(1, log);
+  FOR s := 0 TO symbols - 1 DO
+    shares[s] := 0;
+    IF counts[s] > 0 THEN shares[s] := (2 * LSL(counts[s], log) + total) DIV (2 * total); IF shares[s] = 0 THEN shares[s] := 1 END END;
+    DEC(rest, shares[s])
+  END;
+  WHILE rest # 0 DO   (* the largest share pays, or gains, what rounding has changed; it does not fall below one *)
+    most := 0; FOR s := 1 TO symbols - 1 DO IF shares[s] > shares[most] THEN most := s END END;
+    IF rest > 0 THEN INC(shares[most], rest); rest := 0
+    ELSIF -rest <= shares[most] DIV 4 THEN INC(shares[most], rest); rest := 0
+    ELSE s := (shares[most] + 3) DIV 4; IF s >= shares[most] THEN s := shares[most] - 1 END; IF s > -rest THEN s := -rest END;
+      DEC(shares[most], s); INC(rest, s)
+    END
+  END
+END Share;
+
+(** The table to write with these shares. *)
+PROCEDURE Prepare*(VAR t: Table; symbols: INTEGER);
+VAR symbolOf: ARRAY I.MostStates OF BYTE; next: I.Counts; i, s, at: INTEGER;
+BEGIN
+  I.Spread(t.shares, symbols, t.log, symbolOf); at := 0;
+  FOR s := 0 TO symbols - 1 DO t.first[s] := at; next[s] := at; INC(at, ABS(t.shares[s])) END;
+  FOR i := 0 TO LSL(1, t.log) - 1 DO s := symbolOf[i]; t.cells[next[s]] := i; INC(next[s]) END
+END Prepare;
+
+(* The state to begin with, for the symbol that is read last. *)
+PROCEDURE Start(t: Table; symbol: INTEGER): INTEGER;
+RETURN LSL(1, t.log) + t.cells[t.first[symbol]]
+END Start;
+
+(* Go to a state from which the reader first gets `symbol` and then the present state. *)
+PROCEDURE Write(t: Table; VAR w: Writer; VAR out: I.Room; symbol: INTEGER; VAR state: INTEGER);
+VAR n, bits: INTEGER;
+BEGIN
+  n := ABS(t.shares[symbol]); bits := t.log - I.Highest(n);
+  IF ASR(state, bits) < n THEN DEC(bits) END;
+  Put(w, out, state, bits); state := LSL(1, t.log) + t.cells[t.first[symbol] + ASR(state, bits) - n]
+END Write;
+
+(* The state that is read first. *)
+PROCEDURE Stop(t: Table; VAR w: Writer; VAR out: I.Room; state: INTEGER);
+BEGIN Put(w, out, state, t.log)
+END Stop;
+
+(** The description of the shares: RFC 8878, section 4.1.1. *)
+PROCEDURE Describe*(t: Table; VAR out: I.Room; VAR at: INTEGER);
+VAR w: Writer; s, rest, value, bits, short, zeros: INTEGER;
+BEGIN
+  Begin(w, at); Put(w, out, t.log - 5, 4); rest := LSL(1, t.log); s := 0;
+  WHILE rest > 0 DO
+    value := t.shares[s] + 1; bits := I.Highest(rest + 1) + 1; short := LSL(1, bits) - 1 - (rest + 1);
+    IF value < short THEN Put(w, out, value, bits - 1)
+    ELSIF value < LSL(1, bits - 1) THEN Put(w, out, value, bits)
+    ELSE Put(w, out, value + short, bits)
+    END;
+    DEC(rest, ABS(t.shares[s])); INC(s);
+    IF value = 1 THEN
+      zeros := 0; WHILE t.shares[s] = 0 DO INC(s); INC(zeros) END;
+      WHILE zeros >= 3 DO Put(w, out, 3, 2); DEC(zeros, 3) END; Put(w, out, zeros, 2)   (* LIMITS.md#fixed-by-the-standard *)
+    END
+  END;
+  IF w.count > 0 THEN out[w.at] := w.bits; INC(w.at) END; at := w.at
+END Describe;
+
+(* Let order[i] sink in the heap order[0 .. n), the most frequent on top. *)
+PROCEDURE Sift(counts: I.Counts; VAR order: ARRAY OF INTEGER; i, n: INTEGER);
+VAR j, s: INTEGER; more: BOOLEAN;
+BEGIN
+  s := order[i]; more := TRUE;
+  WHILE more & (2 * i + 1 < n) DO
+    j := 2 * i + 1; IF j + 1 < n THEN IF counts[order[j + 1]] > counts[order[j]] THEN INC(j) END END;
+    IF counts[order[j]] > counts[s] THEN order[i] := order[j]; i := j ELSE more := FALSE END
+  END;
+  order[i] := s
+END Sift;
+
+(** A Huffman code of at most 11 bits for symbols that occur counts[s] times. There have to be two or more. *)
+PROCEDURE Build*(counts: I.Counts; VAR c: Code);
+VAR order: ARRAY Symbols OF INTEGER; weight, parent, depth: ARRAY 2 * Symbols OF INTEGER; first: ARRAY I.HuffmanBits + 3 OF INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+    n, s, i, j, leaf, tree, next, a, k, x, room: INTEGER;
+
+  PROCEDURE Lightest(): INTEGER;
+  VAR x: INTEGER;
+  BEGIN
+    IF (leaf < n) & ((tree = next) OR (weight[leaf] <= weight[tree])) THEN x := leaf; INC(leaf) ELSE x := tree; INC(tree) END
+  RETURN x
+  END Lightest;
+
+BEGIN
+  (* The symbols in order of their counts, the rarest first. *)
+  n := 0; FOR s := 0 TO Symbols - 1 DO c.length[s] := 0; IF counts[s] > 0 THEN order[n] := s; INC(n); c.last := s END END;
+  k := n DIV 2;   (* heapsort: the order of equal counts does not matter *)
+  FOR i := k - 1 TO 0 BY -1 DO Sift(counts, order, i, n) END;
+  FOR i := n - 1 TO 1 BY -1 DO s := order[0]; order[0] := order[i]; order[i] := s; Sift(counts, order, 0, i) END;
+
+  FOR i := 0 TO n - 1 DO weight[i] := counts[order[i]] END;
+  leaf := 0; tree := n; next := n;
+  WHILE next < 2 * n - 1 DO a := Lightest(); j := Lightest(); weight[next] := weight[a] + weight[j]; parent[a] := next; parent[j] := next; INC(next) END;   (* LIMITS.md#fixed-by-the-standard *)
+  depth[next - 1] := 0; room := LSL(1, I.HuffmanBits);
+  FOR i := next - 2 TO 0 BY -1 DO depth[i] := depth[parent[i]] + 1 END;
+  FOR i := 0 TO n - 1 DO IF depth[i] > I.HuffmanBits THEN depth[i] := I.HuffmanBits END; DEC(room, LSL(1, I.HuffmanBits - depth[i])) END;
+
+  (* Codes that were cut take too much room: make others longer, the rarest first. Then give away what is left over. *)
+  WHILE room < 0 DO
+    k := -1; FOR i := 0 TO n - 1 DO IF depth[i] < I.HuffmanBits THEN IF k < 0 THEN k := i ELSIF depth[i] > depth[k] THEN k := i END END END;
+    INC(depth[k]); INC(room, LSL(1, I.HuffmanBits - depth[k]))
+  END;
+  WHILE room > 0 DO
+    k := n - 1; WHILE LSL(1, I.HuffmanBits - depth[k]) > room DO DEC(k) END;
+    DEC(room, LSL(1, I.HuffmanBits - depth[k])); DEC(depth[k])
+  END;
+
+  c.longest := 0; FOR i := 0 TO n - 1 DO c.length[order[i]] := depth[i]; IF depth[i] > c.longest THEN c.longest := depth[i] END END;
+  (* The words, as the reader finds them: the longest codes first, and those of one length in the order of the symbols. *)
+  FOR s := 0 TO Symbols - 1 DO IF c.length[s] > 0 THEN x := c.longest + 1 - c.length[s]; INC(first[x + 1], LSL(1, x - 1)) END END;
+  FOR i := 2 TO c.longest + 1 DO INC(first[i], first[i - 1]) END;
+  FOR s := 0 TO Symbols - 1 DO
+    IF c.length[s] > 0 THEN x := c.longest + 1 - c.length[s]; c.word[s] := ASR(first[x], x - 1); INC(first[x], LSL(1, x - 1)) END
+  END
+END Build;
+
+(** The description of a Huffman code: RFC 8878, section 4.2.1. FALSE if it cannot be described; then nothing counts as written. *)
+PROCEDURE DescribeCode*(c: Code; VAR out: I.Room; VAR at: INTEGER): BOOLEAN;
+VAR t: Table; w: Writer; counts: I.Counts; weight: ARRAY Symbols + 1 OF INTEGER; state: ARRAY 2 OF INTEGER; s, n, i, kinds, size, begin: INTEGER; ok: BOOLEAN;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  n := c.last; begin := at; ok := FALSE; size := Direct; kinds := 0;   (* the weight of the last symbol is not written *)
+  FOR s := 0 TO n - 1 DO
+    weight[s] := 0; IF c.length[s] > 0 THEN weight[s] := c.longest + 1 - c.length[s] END;
+    IF counts[weight[s]] = 0 THEN INC(kinds) END; INC(counts[weight[s]])
+  END;
+  IF kinds > 1 THEN
+    t.log := WeightLog; Share(counts, Weights, n, t.log, t.shares); Prepare(t, Weights);
+    INC(at); Describe(t, out, at); Begin(w, at);
+    state[(n - 1) MOD 2] := Start(t, weight[n - 1]); state[n MOD 2] := Start(t, weight[n - 2]);
+    FOR i := n - 3 TO 0 BY -1 DO Write(t, w, out, weight[i], state[i MOD 2]) END;
+    Stop(t, w, out, state[1]); Stop(t, w, out, state[0]); Close(w, out); at := w.at;
+    size := at - begin - 1; IF size < 128 THEN out[begin] := size; ok := TRUE END   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+  IF (n <= Direct) & (~ok OR ((n + 1) DIV 2 < size)) THEN   (* LIMITS.md#fixed-by-the-standard *)
+    weight[n] := 0; at := begin; out[at] := 127 + n; INC(at); ok := TRUE;
+    FOR i := 0 TO (n + 1) DIV 2 - 1 DO out[at] := weight[2 * i] * 16 + weight[2 * i + 1]; INC(at) END   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+  IF ~ok THEN at := begin END
+RETURN ok
+END DescribeCode;
+
+(** Write literals[from .. to) with a Huffman code, the last one first. *)
+PROCEDURE Stream*(c: Code; literals: I.Room; from, to: INTEGER; VAR out: I.Room; VAR at: INTEGER);
+VAR w: Writer; k, i, s, place, bits, count: INTEGER; word: ARRAY Symbols OF INTEGER;
+BEGIN
+  FOR s := 0 TO Symbols - 1 DO word[s] := c.word[s] * 16 + c.length[s] END;
+  i := to - 1; place := at; bits := 0; count := 0;
+  WHILE i - from >= 3 DO   (* four at a time: 7 + 4 * 11 bits *)   (* LIMITS.md#whole-words *)
+    IF (i >= 3) & (i < LEN(literals)) THEN   (* LIMITS.md#whole-words *)
+      s := word[literals[i]]; bits := bits + LSL(s DIV 16, count); INC(count, s MOD 16);
+      s := word[literals[i - 1]]; bits := bits + LSL(s DIV 16, count); INC(count, s MOD 16);
+      s := word[literals[i - 2]]; bits := bits + LSL(s DIV 16, count); INC(count, s MOD 16);
+      s := word[literals[i - 3]]; bits := bits + LSL(s DIV 16, count); INC(count, s MOD 16)
+    END;
+    Flush(out, place, bits, count); DEC(i, 4)
+  END;
+  w.at := place; w.bits := bits; w.count := count;
+  FOR k := i TO from BY -1 DO s := literals[k]; Put(w, out, c.word[s], c.length[s]) END;
+  Close(w, out); at := w.at
+END Stream;
+
+(** The code of a number of literals, or of the length of a match. *)
+PROCEDURE LengthCode*(n: INTEGER): INTEGER;
+VAR c: INTEGER;
+BEGIN
+  IF n < 16 THEN c := n ELSIF n >= 64 THEN c := I.Highest(n) + 19 ELSE c := 16; WHILE I.lengthBase[c + 1] <= n DO INC(c) END END
+RETURN c
+END LengthCode;
+
+PROCEDURE MatchCode*(n: INTEGER): INTEGER;
+VAR c: INTEGER;
+BEGIN
+  IF n < 35 THEN c := n - 3 ELSIF n >= 131 THEN c := I.Highest(n - 3) + 36 ELSE c := 32; WHILE I.matchBase[c + 1] <= n DO INC(c) END END
+RETURN c
+END MatchCode;
+
+(** Write the sequences, the last one first. FALSE if they take too much room. *)
+PROCEDURE Sequences*(lengths, offsets, matches: Column; count: INTEGER; tl, to, tm: Table; VAR out: I.Room; VAR at: INTEGER): BOOLEAN;
+VAR w: Writer; i, a, b, c, l, o, m, length, offset, match: INTEGER; ok: BOOLEAN;
+BEGIN
+  Begin(w, at); i := count - 1; ok := TRUE;
+  WHILE ok & (i >= 0) DO
+    length := lengths[i]; offset := offsets[i]; match := matches[i]; l := LengthCode(length); o := I.Highest(offset); m := MatchCode(match);
+    IF i = count - 1 THEN a := Start(tl, l); b := Start(to, o); c := Start(tm, m)
+    ELSE Write(to, w, out, o, b); Write(tm, w, out, m, c); Write(tl, w, out, l, a) END;
+    Put(w, out, length - I.lengthBase[l], I.lengthBits[l]); Put(w, out, match - I.matchBase[m], I.matchBits[m]); Put(w, out, offset, o);
+    DEC(i); ok := w.at < Enough
+  END;
+  IF ok THEN Stop(tm, w, out, c); Stop(to, w, out, b); Stop(tl, w, out, a); Close(w, out) END; at := w.at
+RETURN ok
+END Sequences;
+END Zstd.Codes.

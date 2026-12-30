@@ -1,0 +1,254 @@
+MODULE Writing;
+(* Pack with the stream, and unpack again: every rule of a call, and data for each way through the encoder. tests/files lets the zstd
+   program read what this library writes. *)
+IMPORT Bytes, Random, D := Zstd.Decoder, E := Zstd.Encoder, IO, IO.Console, Text;
+
+CONST Size = 3000000;
+
+VAR e: E.Encoder; d: D.Decoder; data: ARRAY Size OF BYTE; packed: ARRAY Size + 1000 OF BYTE; window: ARRAY 524288 + D.Margin OF BYTE; r: Random.State; last: INTEGER;
+
+PROCEDURE Below(n: INTEGER): INTEGER;
+VAR x: INTEGER;
+BEGIN ASSERT(Random.Below(r, n, x))
+RETURN x
+END Below;
+
+(* Unpack packed[0 .. m) and compare it with data[0 .. n). *)
+PROCEDURE Compare(m, n: INTEGER);
+VAR status, i, at: INTEGER; input, output: Bytes.Range;
+BEGIN
+  ASSERT(D.Open(d, D.Frame, n) = D.Ok); input.start := 0; input.count := m; at := 0;
+  REPEAT
+    status := D.Step(d, packed, input, window, output);
+    FOR i := 0 TO output.count - 1 DO ASSERT(window[output.start + i] = data[at + i]) END; INC(at, output.count)
+  UNTIL status # D.NeedOutput;
+  ASSERT((status = D.Done) & (at = n) & (input.count = 0))
+END Compare;
+
+(* Pack data[0 .. n) in pieces of less than `most` bytes, and compare. The result is the number of bytes packed. *)
+PROCEDURE Pack(n, size, most: INTEGER): INTEGER;
+VAR k, m, status: INTEGER; input, room: Bytes.Range;
+BEGIN
+  ASSERT(E.Open(e, size) = E.Ok); k := 0; m := 0;
+  REPEAT
+    input.start := k; input.count := Below(most); IF input.count > n - k THEN input.count := n - k END; room.start := m; room.count := Below(most);
+    IF room.count > LEN(packed) - m THEN room.count := LEN(packed) - m END;
+    status := E.Step(e, data, input, packed, room); ASSERT((status = E.NeedOutput) & (room.count = 0) OR (status = E.NeedInput) & (input.count = 0));
+    k := input.start; m := room.start
+  UNTIL (k = n) & (status = E.NeedInput);
+  REPEAT room.start := m; room.count := 1 + Below(most); status := E.Finish(e, packed, room); m := room.start UNTIL status # E.NeedOutput;
+  ASSERT(status = E.Done); Compare(m, n)
+RETURN m
+END Pack;
+
+(* Both with and without the size; it grows by no more than the documentation says. `last` is what the last call has packed. *)
+PROCEDURE Both(name: STRING; n: INTEGER);
+VAR m, k: INTEGER;
+BEGIN
+  m := Pack(n, n, 200000); last := m; k := Pack(n, E.Unknown, 30000); ASSERT((m <= n + 18 + 3 * (n DIV 131072 + 1)) & (k <= m + 1));
+  ASSERT(Console.PrintLine(name + (": " + Text.FromInt(n)) + (" to " + Text.FromInt(m))) = IO.Ok)
+END Both;
+
+(* What is announced has to come: neither more nor less makes a wrong frame. *)
+PROCEDURE Announced;
+VAR input, room: Bytes.Range; status: INTEGER;
+BEGIN
+  ASSERT((E.Open(e, 10) = E.Ok) & (E.Open(e, -2) = E.InvalidRange));                (* that one has changed nothing *)
+  input.start := 3; input.count := 11; room.start := 0; room.count := 100;
+  ASSERT((E.Step(e, data, input, packed, room) = E.InvalidRange) & (input.start = 3) & (input.count = 11) & (room.start = 0));     (* one more *)
+  input.start := 0; input.count := 9; ASSERT((E.Step(e, data, input, packed, room) = E.NeedInput) & (input.start = 9));
+  ASSERT((E.Finish(e, packed, room) = E.InvalidRange) & (room.start = 0) & (room.count = 100));   (* one less *)
+  input.start := 9; input.count := 2; ASSERT(E.Step(e, data, input, packed, room) = E.InvalidRange);
+  input.count := 1; ASSERT(E.Step(e, data, input, packed, room) = E.NeedInput);
+  ASSERT(E.Finish(e, packed, room) = E.Done); Compare(room.start, 10); ASSERT(packed[5] = 10);
+  ASSERT((E.Finish(e, packed, room) = E.InvalidState) & (E.Step(e, data, input, packed, room) = E.InvalidState));
+
+  (* The size 0: a complete frame, and nothing may come. *)
+  ASSERT(E.Open(e, 0) = E.Ok); input.start := 0; input.count := 1; room.start := 0; room.count := 100;
+  ASSERT(E.Step(e, data, input, packed, room) = E.InvalidRange); input.count := 0; ASSERT(E.Step(e, data, input, packed, room) = E.NeedInput);
+  ASSERT(E.Finish(e, packed, room) = E.Done); Compare(room.start, 0); ASSERT(packed[5] = 0);
+
+  (* Unknown: if all of it comes before anything is written, the header has the size nevertheless. *)
+  ASSERT(E.Open(e, E.Unknown) = E.Ok); room.start := 0; room.count := 100; ASSERT(E.Finish(e, packed, room) = E.Done); Compare(room.start, 0);
+
+  (* Ranges, and an encoder that was never opened. *)
+  ASSERT(E.Open(e, E.Unknown) = E.Ok); input.start := Size; input.count := 1; ASSERT(E.Step(e, data, input, packed, room) = E.InvalidRange);
+  input.count := 0; room.start := LEN(packed); room.count := 1; ASSERT((E.Step(e, data, input, packed, room) = E.InvalidRange) & (E.Finish(e, packed, room) = E.InvalidRange));
+  room.count := 0; ASSERT((E.Step(e, data, input, packed, room) = E.NeedInput) & (E.Finish(e, packed, room) = E.NeedOutput));
+  ASSERT(E.Step(e, data, input, packed, room) = E.InvalidState);                    (* after Finish *)
+  room.start := 0; room.count := 100; status := E.Finish(e, packed, room); ASSERT(status = E.Done); Compare(room.start, 0)
+END Announced;
+
+(* Tables behind random bytes: 20000 records of `length` bytes that differ from the one before in one byte, or in none. Looking only here
+   and there in random data would miss them. *)
+PROCEDURE Records(noise, length: INTEGER): INTEGER;
+VAR i, n: INTEGER;
+BEGIN
+  FOR i := 0 TO noise + length - 1 DO data[i] := Below(256) END; n := noise + 20000 * length; IF n > 400000 THEN n := 400000 END;
+  FOR i := noise + length TO n - 1 DO data[i] := data[i - length]; IF ((i - noise) MOD length = length DIV 2) & (length > 7) THEN data[i] := (i - noise) DIV length MOD 256 END END
+RETURN Pack(n, n, 200000)
+END Records;
+
+(* Two blocks: the first is stored although it has a repeat, so the reader does not learn its distance. The second one uses it again. *)
+PROCEDURE Stored;
+VAR i, m: INTEGER;
+BEGIN
+  FOR i := 0 TO 199999 DO data[i] := Below(256) END; FOR i := 200 TO 206 DO data[i] := data[i - 100] END;
+  FOR i := 131172 TO 131372 DO data[i] := data[i - 100] END; m := Pack(200000, 200000, 200000); ASSERT((packed[9] DIV 2 MOD 4 = 0) & (m < 199900))
+END Stored;
+
+(* Numbers of literals at the borders between the forms of their header. *)
+PROCEDURE Borders;
+VAR i, n, m: INTEGER;
+BEGIN
+  FOR i := 0 TO 16499 DO data[i] := Below(100) END;   (* so many symbols that nothing repeats *)
+  FOR n := 20 TO 40 DO m := Pack(n, n, 100) END; FOR n := 250 TO 270 DO m := Pack(n, n, 1000) END; FOR n := 1015 TO 1050 DO m := Pack(n, n, 2000) END;
+  FOR n := 16375 TO 16450 DO m := Pack(n, n, 20000) END; ASSERT(m < 14500)
+END Borders;
+
+(* data[from ..): a whole block in which the codes take `saved` bits less than the bytes, and the description of the code more than that:
+   50 values with codes of 7 bits, 100 with 9 and 106 with 8. *)
+PROCEDURE NarrowBlock(from, saved: INTEGER);
+VAR i, k, n, s, x: INTEGER;
+BEGIN
+  i := 0;
+  FOR s := 0 TO 255 DO
+    IF s < 50 THEN n := 636 + (saved + s) DIV 50 ELSIF s < 150 THEN n := 318 ELSE n := (131072 - 2 * 31800 - saved + s - 150) DIV 106 END;
+    FOR k := 1 TO n DO data[from + i] := s; INC(i) END
+  END;
+  ASSERT(i = 131072);
+  FOR i := 131071 TO 1 BY -1 DO k := Below(i + 1); x := data[from + i]; data[from + i] := data[from + k]; data[from + k] := x END
+END NarrowBlock;
+
+(* Such blocks first and later in a frame, behind a short and behind the longest header. *)
+PROCEDURE Narrow;
+VAR i: INTEGER; input, room: Bytes.Range;
+BEGIN
+  FOR i := 0 TO 5 DO NarrowBlock(0, 130 + 20 * i); Both("a block that saves little", 131072) END;
+  NarrowBlock(131072, 130); NarrowBlock(262144, 150); Both("three of them", 393216);
+  ASSERT(E.Open(e, 200000000H) = E.Ok); input.start := 0; input.count := 393216; room.start := 0; room.count := LEN(packed);
+  ASSERT((E.Step(e, data, input, packed, room) = E.NeedInput) & (input.count = 0) & (room.start > 262144))
+END Narrow;
+
+(* The size stands in 4 bytes up to 2^32 - 1, and from 2^32 on in 8. The rest of such a frame never comes here. *)
+PROCEDURE LargeSizes;
+
+  (* The number of bytes of the size, as the first byte of the header says it. *)
+  PROCEDURE Field(size: INTEGER): INTEGER;
+  VAR i, v, n: INTEGER; input, room: Bytes.Range;
+  BEGIN
+    ASSERT(E.Open(e, size) = E.Ok); input.start := 0; input.count := 131073; room.start := 0; room.count := LEN(packed);
+    ASSERT(E.Step(e, data, input, packed, room) = E.NeedInput); n := LSL(1, packed[4] DIV 64);
+    v := 0; FOR i := n - 1 TO 0 BY -1 DO v := LSL(v, 8) + packed[6 + i] END; ASSERT(v = size);
+    ASSERT(D.Open(d, D.Frame, size - 1) = D.Ok); input.start := 0; input.count := 6 + n;
+    ASSERT((D.Step(d, packed, input, window, room) = D.TooLarge) & (D.ErrorAt(d) = 5 + n));
+    ASSERT(D.Open(d, D.Frame, size) = D.Ok); input.start := 0; input.count := 6 + n; ASSERT(D.Step(d, packed, input, window, room) = D.NeedInput)
+  RETURN n
+  END Field;
+
+BEGIN ASSERT(Field(0FFFFFFFFH) = 4); ASSERT(Field(100000000H) = 8); ASSERT(Field(7FFFFFFFFFFFFFFFH) = 8)
+END LargeSizes;
+
+(* Sizes around whole blocks: the frame ends with the last full block, or with a block of 1 to 9 bytes, or lacks one byte of a full one. *)
+PROCEDURE Edges;
+VAR i, k, n, m: INTEGER;
+BEGIN
+  FOR i := 0 TO 262144 DO data[i] := Below(256) END;
+  FOR k := 1 TO 2 DO
+    FOR n := 131072 * k - 1 TO 131072 * k + 1 DO   (* stored: a header of 9 or 6 bytes, 3 for each block, the checksum *)
+      m := (n + 131071) DIV 131072 * 3 + 4; ASSERT(Pack(n, n, 200000) = n + 9 + m); ASSERT(Pack(n, E.Unknown, 200000) = n + 6 + 3 * ORD(n <= 131072) + m)
+    END
+  END;
+  FOR i := 0 TO 999 DO data[i] := 97 + Below(26) END; i := 1000;
+  WHILE i < 1048600 DO k := Below(980); FOR n := 0 TO 3 + Below(12) DO data[i] := data[k + n]; INC(i) END END;
+  FOR n := 131071 TO 131081 DO m := Pack(n, n, 200000) + Pack(n, E.Unknown, 200000); ASSERT(m < 2 * n) END;
+  FOR k := 2 TO 8 BY 2 DO FOR n := 131072 * k - 1 TO 131072 * k + 1 DO m := Pack(n, n, 200000); ASSERT(m < n) END END;
+  FOR i := 0 TO 262144 DO data[i] := 7 END;
+  FOR k := 1 TO 2 DO FOR n := 131072 * k - 1 TO 131072 * k + 1 DO m := Pack(n, n, 200000); ASSERT(m < 30) END END
+END Edges;
+
+(* Blocks that are nearly as large packed as before: the literals, or the literals and the repeats together, end below, at and above the
+   size from which a block is stored. So do codes that end there. *)
+PROCEDURE Full;
+VAR i, k, n, from, m, stored, packs: INTEGER;
+BEGIN
+  FOR k := 0 TO 40 DO
+    FOR i := 0 TO 131071 DO data[i] := Below(256) END; i := 2000;
+    FOR n := 1 TO 40 * k DO from := Below(i - 10); FOR m := 0 TO 5 DO data[i + m] := data[from + m] END; INC(i, 80) END;   (* repeats of 6 bytes *)
+    m := Pack(131072, 131072, 200000); ASSERT(m <= 131088); IF m = 131088 THEN INC(stored) ELSE INC(packs) END
+  END;
+  ASSERT((stored > 5) & (packs > 5)); stored := 0; packs := 0;
+  FOR k := 0 TO 24 DO
+    NarrowBlock(0, 7000 + 200 * k); m := Pack(131072, 131072, 200000); ASSERT(m <= 131088); IF m = 131088 THEN INC(stored) ELSE INC(packs) END
+  END;
+  ASSERT((stored > 5) & (packs > 5))   (* codes *)
+END Full;
+
+(* Codes that are hard to describe: 192 equal ones and one short one, which has no description at all, so the bytes stay as they are;
+   one of 1 bit and 255 long ones (81920 bytes, but short repeats take the place of literals that cost less); and as many lengths as there are, for all 256 bytes. *)
+PROCEDURE Descriptions;
+VAR i, k, n, s: INTEGER;
+  PROCEDURE Mix; VAR i, k, x: INTEGER;
+  BEGIN FOR i := n - 1 TO 1 BY -1 DO k := Below(i + 1); x := data[i]; data[i] := data[k]; data[k] := x END
+  END Mix;
+BEGIN
+  n := 131072; FOR i := 0 TO n - 1 DO IF i < 98304 THEN data[i] := i MOD 192 ELSE data[i] := 192 END END; Mix; Both("no description", n);
+  FOR i := 0 TO n - 1 DO IF i < 65536 THEN data[i] := 255 ELSE data[i] := i MOD 255 END END; Mix; Both("one short code", n); ASSERT(last < 90000);
+  FOR i := 0 TO n - 1 DO IF i < 65536 THEN data[i] := 0 ELSE data[i] := 1 + i MOD 255 END END; Mix; Both("one short code, the first", n); ASSERT(last < 90000);
+  i := 0; FOR s := 0 TO 255 DO FOR k := 1 TO 1 + LSL(1, s * 77 MOD 256 DIV 21) DO IF i < n THEN data[i] := s; INC(i) END END END; n := i; Mix; Both("codes of all lengths", n)
+END Descriptions;
+
+(* Nothing but repeats of 5 bytes: the most sequences that a block can get, more than 128 times 128 of them. *)
+PROCEDURE Tokens;
+VAR i, k, m: INTEGER;
+BEGIN
+  FOR i := 0 TO 9999 DO data[i] := Below(256) END; i := 10000;
+  WHILE i < 400000 DO k := 5 * Below(2000); FOR m := 0 TO 4 DO data[i + m] := data[k + m] END; INC(i, 5) END;
+  Both("repeats of five bytes", 400000); ASSERT(last < 250000)
+END Tokens;
+
+PROCEDURE AllRecords;
+VAR length, noise, m, most, sum: INTEGER;
+BEGIN
+  FOR length := 1 TO 70 DO
+    noise := 40000 + 1000 * length; m := Records(noise, length) - noise; INC(sum, m); IF m > most THEN most := m END;
+    IF length MOD 7 = 1 THEN ASSERT(Console.PrintLine("records of " + Text.FromInt(length) + (" behind random bytes take " + Text.FromInt(m))) = IO.Ok) END
+  END;
+  ASSERT(sum < 30000);   (* 27408 if every place is looked at, 207863 when places passed over were not remembered *)
+  ASSERT(Console.PrintLine("all of them " + Text.FromInt(sum) + (", the largest " + Text.FromInt(most))) = IO.Ok)
+END AllRecords;
+
+PROCEDURE Run*;
+VAR i, n, a, b, k, input: INTEGER; range, room: Bytes.Range;
+BEGIN
+  range.count := 0; room.count := 0; ASSERT((E.Step(e, data, range, packed, room) = E.InvalidState) & (E.Finish(e, packed, room) = E.InvalidState));
+  FOR i := 0 TO 99 DO data[i] := i * 7 MOD 256 END; Announced;
+  FOR n := 0 TO 40 DO input := Pack(n, n, 30); input := Pack(n, E.Unknown, 5) END;
+  Random.Seed(r, 6); AllRecords; Random.Seed(r, 5);
+
+  FOR i := 0 TO Size - 1 DO data[i] := Below(256) END; Both("noise", 400000);
+  FOR i := 524288 TO Size - 1 DO data[i] := data[i - 524288] END; Both("noise again after one window", Size);        (* the farthest repeat *)
+  FOR i := 0 TO Size - 1 DO IF i >= 524289 THEN data[i] := data[i - 524289] END END; Both("noise again one byte farther", 1500000);
+  FOR i := 0 TO Size - 1 DO data[i] := 7 END; Both("one byte", Size); Both("one byte, a full block", 131072); Both("and one more", 131073);
+  FOR i := 0 TO Size - 1 DO data[i] := 97 + Below(16) END; Both("sixteen letters", 300000);
+  FOR i := 0 TO Size - 1 DO data[i] := Below(130) END; Both("more than 128 symbols", 300000);
+
+  (* Counts like those of Fibonacci: codes that would have more than 11 bits. *)
+  i := 0; a := 1; b := 1; k := 0; WHILE i + a <= 120000 DO FOR n := 1 TO a DO data[i] := k; INC(i) END; INC(k); n := a + b; a := b; b := n END; n := i;
+  FOR i := n - 1 TO 1 BY -1 DO k := Below(i + 1); a := data[i]; data[i] := data[k]; data[k] := a END; Both("very uneven counts", n);
+
+  (* Words out of a small book, with single bytes between them: many short repeats, and all three earlier offsets. *)
+  FOR i := 0 TO 2999 DO data[i] := 97 + Below(26) END; i := 3000;
+  WHILE i < Size - 40 DO k := Below(2980); FOR n := 0 TO 3 + Below(12) DO data[i] := data[k + n]; INC(i) END; IF Below(3) = 0 THEN data[i] := Below(256); INC(i) END END;
+  Both("words", 2900000); ASSERT(last < 1223000);   (* 1222328; more if places are lost when the older half of the data is dropped *)
+  FOR i := 4000 TO Size - 1 DO IF Below(9) = 0 THEN data[i] := Below(256) ELSE data[i] := data[i - 1000 * (1 + i DIV 5000 MOD 3)] END END; Both("records", 1200000); Stored; Borders; Narrow; LargeSizes; Edges; Full; Descriptions; Tokens;
+
+  (* Three distances in any order: the reader's three earlier offsets are all in use, and change places. *)
+  FOR i := 0 TO 2999 DO data[i] := Below(256) END; i := 3000;
+  WHILE i < 400000 DO
+    k := Below(3); a := 2900 - 1200 * ORD(k = 1) - 1900 * ORD(k = 2); FOR n := 0 TO 5 + Below(20) DO data[i] := data[i - a]; INC(i) END;
+    FOR n := 1 TO Below(3) DO data[i] := Below(256); INC(i) END
+  END;
+  Both("three distances", 400000)
+END Run;
+END Writing.

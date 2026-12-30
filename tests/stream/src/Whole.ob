@@ -1,0 +1,247 @@
+MODULE Whole;
+(* Whole values with each of their windows, frames behind frames, windows that go round, contents of more than a megabyte, and damage. *)
+IMPORT M := Making, Samples, Zstd, D := Zstd.Decoder, E := Zstd.Encoder, Bytes, Managed := Bytes.Managed, Random;
+
+CONST Limit = 100000000;
+
+VAR
+  d: D.Decoder; r: Random.State; back, first: M.Buffer;
+  (* Windows of exactly the length that these window sizes need: 1 KiB, 3.25 KiB, 11 KiB, 48 KiB, 144 KiB and 320 KiB. *)
+  a: ARRAY 3072 OF BYTE; b: ARRAY 9984 OF BYTE; c: ARRAY 33792 OF BYTE; f: ARRAY 147456 OF BYTE; g: ARRAY 409600 OF BYTE; h: ARRAY 589824 OF BYTE;
+  short: ARRAY 3071 OF BYTE;
+
+PROCEDURE Below(n: INTEGER): INTEGER;
+VAR x: INTEGER;
+BEGIN ASSERT(Random.Below(r, n, x))
+RETURN x
+END Below;
+
+PROCEDURE Value(a: M.Buffer; n: INTEGER): BYTES;
+VAR value: BYTES;
+BEGIN ASSERT(Managed.Freeze(a, n, value) = Managed.Ok)
+RETURN value
+END Value;
+
+(* Unpack the first n bytes of M.packed to back, in pieces of 1 to `most` bytes, or in one if that is 0. *)
+PROCEDURE Through(VAR window: ARRAY OF BYTE; format, n, most, limit: INTEGER; VAR size: INTEGER): INTEGER;
+VAR status, given, i: INTEGER; input, output: Bytes.Range;
+BEGIN
+  ASSERT(D.Open(d, format, limit) = D.Ok); size := 0; given := 0; input.start := 0; input.count := 0;
+  REPEAT
+    IF input.count = 0 THEN
+      input.start := given; input.count := n - given; IF most > 0 THEN i := 1 + Below(most); IF i < input.count THEN input.count := i END END;
+      INC(given, input.count)
+    END;
+    status := D.Step(d, M.packed, input, window, output);
+    FOR i := 0 TO output.count - 1 DO back[size + i] := window[output.start + i] END; INC(size, output.count)
+  UNTIL (status # D.NeedOutput) & ((status # D.NeedInput) OR (given = n) & (input.count = 0));
+  IF status = D.NeedInput THEN status := D.Finish(d) END
+RETURN status
+END Through;
+
+PROCEDURE Same(a, b: M.Buffer; n: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < n) & (a[i] = b[i]) DO INC(i) END
+RETURN i = n
+END Same;
+
+PROCEDURE Texts;
+BEGIN
+  ASSERT(Zstd.Describe(Zstd.Ok) = "ok");
+  ASSERT(Zstd.Describe(Zstd.InvalidRange) = "an argument is outside its allowed range");
+  ASSERT(Zstd.Describe(Zstd.TooLarge) = "the data is larger than the limit allows");
+  ASSERT(Zstd.Describe(Zstd.Truncated) = "the compressed data ends too early");
+  ASSERT(Zstd.Describe(Zstd.Corrupt) = "the compressed data is damaged or has another format");
+  ASSERT(Zstd.Describe(Zstd.Unsupported) = "the compressed data uses a feature that is not supported");
+  ASSERT(Zstd.Describe(Zstd.TrailingData) = "more bytes follow the end of the compressed data");
+  ASSERT(Zstd.Describe(Zstd.WindowTooLarge) = "the compressed data needs a longer window than allowed");
+  ASSERT(Zstd.Describe(D.InvalidState) = "the stream is not open for this call");
+  ASSERT(Zstd.Describe(D.NeedInput) = "the stream needs more input");
+  ASSERT(Zstd.Describe(E.NeedOutput) = "the stream needs more room for its output");
+  ASSERT(Zstd.Describe(E.Done) = "the stream is complete");
+  ASSERT((Zstd.Describe(-1) = "unknown status") & (Zstd.Describe(12) = "unknown status"))
+END Texts;
+
+(* A frame that asks for this window, as its header writes it, and holds only abc. *)
+PROCEDURE Abc(window: INTEGER);
+VAR i: INTEGER;
+BEGIN M.BeginWindow(window); M.Head(0, 3, TRUE); FOR i := 97 TO 99 DO M.Byte(i); M.Emit(i) END
+END Abc;
+
+(* What Decompress says to such a frame. After a failure the data is as before. *)
+PROCEDURE Asked(window, limit: INTEGER): INTEGER;
+VAR status: INTEGER; data: BYTES;
+BEGIN
+  M.Empty; Abc(window); data := BYTES("before"::bytes); status := Zstd.Decompress(Value(M.packed, M.used), limit, data);
+  IF status = Zstd.Ok THEN ASSERT(data = BYTES("abc"::bytes)) ELSE ASSERT(data = BYTES("before"::bytes)) END
+RETURN status
+END Asked;
+
+(* The three windows of Decompress: each at its end and one step further. *)
+PROCEDURE Windows;
+VAR data: BYTES;
+BEGIN
+  ASSERT(Asked(8 * 8, Limit) = Zstd.Ok);                     (* 256 KiB *)
+  ASSERT(Asked(8 * 8 + 1, Limit) = Zstd.Ok);                 (* 288 KiB *)
+  ASSERT(Asked(13 * 8, Limit) = Zstd.Ok);                    (* 8 MiB *)
+  ASSERT(Asked(13 * 8 + 1, Limit) = Zstd.Ok);                (* 9 MiB *)
+  ASSERT(Asked(17 * 8, 1000000000) = Zstd.Ok);               (* 128 MiB *)
+  ASSERT(Asked(17 * 8 + 1, 1000000000) = Zstd.WindowTooLarge);   (* 144 MiB *)
+  ASSERT(Asked(17 * 8 + 1, 1000) = Zstd.Ok);                 (* it cannot need more than the limit *)
+  M.Empty; Abc(0); Abc(9 * 8); Abc(14 * 8); Abc(0);          (* a later frame needs more than the first *)
+  ASSERT((Zstd.Decompress(Value(M.packed, M.used), Limit, data) = Zstd.Ok) & (data = BYTES("abcabcabcabc"::bytes)))
+END Windows;
+
+(* 100 random bytes, 34 million equal ones, and then the first 34 again: a distance of more than 25 bits. *)
+PROCEDURE Far;
+CONST Between = 260 * 131072;
+VAR i, x, n, other: INTEGER; data: BYTES;
+BEGIN
+  M.Empty; M.BeginWindow(16 * 8); M.Head(0, 100, FALSE); FOR i := 0 TO 99 DO x := Below(256); M.Byte(x); M.Emit(x) END;
+  FOR i := 1 TO 260 DO M.Head(1, 131072, FALSE); M.Byte(7) END;
+  M.Letters(97, 0); M.Put(1); M.Put(54H); M.Put(0); M.Put(25); M.Put(31); M.Field(100 + Between + 3 - 33554432, 25); M.Bits; M.Close(TRUE);
+  ASSERT(Zstd.Decompress(Value(M.packed, M.used), Limit, data) = Zstd.Ok); n := LEN(data); ASSERT(n = 100 + Between + 34);
+  other := 0; FOR i := 0 TO 99 DO x := data[i]; IF x # M.plain[i] THEN INC(other) END END;
+  FOR i := 0 TO 33 DO x := data[100 + Between + i]; IF x # M.plain[i] THEN INC(other) END END;
+  FOR i := 100 TO 99 + Between BY 4099 DO x := data[i]; IF x # 7 THEN INC(other) END END; ASSERT(other = 0);
+
+  (* The longest distance, match and number of literals that a frame can name: 63 bits for one sequence, and a last one over. *)
+  M.Empty; M.BeginWindow(255); M.Head(0, 3, FALSE); FOR i := 97 TO 99 DO M.Byte(i); M.Emit(i) END;
+  M.Letters(97, 0); M.Put(1); M.Put(54H); M.Put(35); M.Put(31); M.Put(52); M.Field(7FFFFFFFH, 31); M.Field(65535, 16); M.Field(65535, 16); M.Field(0, 1); M.Bits; M.Close(TRUE);
+  ASSERT((Through(h, D.Frame, M.used, 0, 500000, n) = D.Corrupt) & (n = 3) & (D.ErrorAt(d) = M.used - 1))
+END Far;
+
+(* A failure stays, and gives nothing to the caller. *)
+PROCEDURE Failures;
+VAR data: BYTES; input, output: Bytes.Range; status, n: INTEGER;
+BEGIN
+  M.Empty; M.Little(0FD2FB528H, 4); M.Byte(4); M.Byte(0); M.Head(0, 3, TRUE); M.Little(636261H, 3); M.Little(1, 4);   (* a wrong checksum *)
+  data := BYTES("before"::bytes); status := Zstd.Decompress(Value(M.packed, M.used), Limit, data);
+  ASSERT((status = Zstd.Corrupt) & (data = BYTES("before"::bytes)));
+  FOR n := 0 TO M.used - 1 DO ASSERT((Zstd.Decompress(Value(M.packed, n), Limit, data) = Zstd.Truncated) & (data = BYTES("before"::bytes))) END;
+  ASSERT((Zstd.Decompress(Value(M.packed, M.used), 2, data) = Zstd.TooLarge) & (Zstd.Decompress(Value(M.packed, M.used), -1, data) = Zstd.InvalidRange));
+  ASSERT(data = BYTES("before"::bytes));
+
+  ASSERT(D.Open(d, D.Frames, 100) = D.Ok); input.start := 0; input.count := M.used; status := D.Step(d, M.packed, input, a, output); ASSERT(status = D.Corrupt);
+  input.start := 2; input.count := 5; status := D.Step(d, M.packed, input, a, output);
+  ASSERT((status = D.Corrupt) & (input.start = 2) & (input.count = 5) & (output.count = 0));   (* the same failure again *)
+  ASSERT((D.Finish(d) = D.Corrupt) & (D.ErrorAt(d) = M.used - 1));
+  ASSERT((D.Open(d, D.Frames, 100) = D.Ok) & (D.ErrorAt(d) = -1) & (D.Finish(d) = D.Truncated) & (D.Finish(d) = D.Truncated) & (D.ErrorAt(d) = 0));
+  input.start := 0; input.count := 4; ASSERT((D.Step(d, M.packed, input, a, output) = D.Truncated) & (input.count = 4))
+END Failures;
+
+(* Nothing of a frame is left for the next one. *)
+PROCEDURE Behind;
+VAR i, k, n, size: INTEGER; data: BYTES;
+
+  PROCEDURE Eight;
+  VAR i: INTEGER;
+  BEGIN M.Head(0, 8, FALSE); FOR i := 65 TO 72 DO M.Byte(i); M.Emit(i) END
+  END Eight;
+
+BEGIN
+  M.Empty;   (* the three earlier distances begin with 1, 4 and 8 each time *)
+  FOR k := 1 TO 3 DO
+    M.Begin; Eight; M.One(97, 1, 5 + 3, 5, 0, FALSE); M.One(98, 1, 6 + 3, 5, 0, FALSE); M.One(99, 1, 7 + 3, 5, 0, TRUE);
+    M.Begin; Eight; M.One(97, 1, k, 5, 0, TRUE)
+  END;
+  ASSERT((Zstd.Decompress(Value(M.packed, M.used), Limit, data) = Zstd.Ok) & (data = Value(M.plain, M.size)));   (* distances *)
+
+  (* The first frame goes round in its window. The second one must not see what is there. *)
+  M.Empty; M.Begin; FOR k := 1 TO 5 DO M.Head(0, 1000, k = 5); FOR i := 1 TO 1000 DO n := Below(256); M.Byte(n); M.Emit(n) END END;
+  M.Begin; Eight; n := M.size; M.One(97, 1, 100 + 3, 5, 0, TRUE);
+  ASSERT((Through(a, D.Frames, M.used, 0, Limit, size) = D.Corrupt) & (size = n) & (D.ErrorAt(d) = M.used - 1));   (* old data *)
+  ASSERT(Same(back, M.plain, n));
+
+  (* What is left of the limit counts, already in the header. *)
+  M.Empty; M.Begin; Eight; M.Head(0, 0, TRUE); n := M.used; M.Little(0FD2FB528H, 4); M.Byte(20H); M.Byte(5); M.Head(0, 5, TRUE); M.Little(0, 5);
+  ASSERT((Through(a, D.Frames, M.used, 0, 12, size) = D.TooLarge) & (size = 8) & (D.ErrorAt(d) = n + 5));
+  ASSERT((Through(a, D.Frames, M.used, 0, 13, size) = D.Done) & (size = 13))
+END Behind;
+
+(* A table of 2^log states for the distances, all of them for the code 3. The standard allows 2^8. *)
+PROCEDURE States(log, status: INTEGER);
+VAR shares: M.Shares; i, size: INTEGER;
+BEGIN
+  M.Empty; M.Begin; M.Head(0, 8, FALSE); FOR i := 65 TO 72 DO M.Byte(i); M.Emit(i) END;
+  M.Letters(97, 1); M.Put(1); M.Put(64H); M.Put(1); FOR i := 0 TO 63 DO shares[i] := 0 END; shares[3] := LSL(1, log); M.Table(shares, log); M.Put(0);
+  M.Field(0, log); M.Field(4, 3); M.Bits; M.Close(TRUE); M.Model(97, 1, 12, 3);
+  ASSERT(Through(a, D.Frame, M.used, 0, 100, size) = status); IF status = D.Done THEN ASSERT((size = 12) & Same(back, M.plain, 12)) END
+END States;
+
+(* Blocks of all kinds, more than twice as much as the window holds. The repeats reach up to its edge. *)
+PROCEDURE Round(VAR window: ARRAY OF BYTE; byte: INTEGER);
+VAR reach, most, target, n, k, i, x, size, far: INTEGER; data: BYTES;
+BEGIN
+  reach := LSL(1, 10 + byte DIV 8); reach := reach + reach DIV 8 * (byte MOD 8); most := reach; IF most > 131072 THEN most := 131072 END;
+  target := 2 * LEN(window) + 20000; M.Empty; M.BeginWindow(byte);
+  WHILE M.size < target DO
+    k := Below(5); n := 1 + Below(most); IF Below(3) = 0 THEN n := 1 + Below(40) END; x := Below(256);
+    IF (k = 0) OR (M.size = 0) THEN M.Head(0, n, FALSE); FOR i := 1 TO n DO x := Below(256); M.Byte(x); M.Emit(x) END
+    ELSIF k = 1 THEN M.Head(1, n, FALSE); M.Byte(x); FOR i := 1 TO n DO M.Emit(x) END
+    ELSE
+      far := M.size; IF far > reach THEN far := reach END; IF Below(2) = 0 THEN far := 1 + Below(far) END;
+      IF n < 160 THEN n := 3 + n MOD 32 ELSE DEC(n, 15) END;
+      M.One(x MOD 200, Below(8), far + 3, n, Below(8), FALSE)
+    END
+  END;
+  M.Head(0, 0, TRUE); ASSERT(M.size > 2 * LEN(window));
+  ASSERT((Through(window, D.Frame, M.used, 0, Limit, size) = D.Done) & (size = M.size)); ASSERT(D.WindowNeeded(d) = LEN(window));
+  ASSERT(Same(back, M.plain, size));   (* in one piece *)
+  ASSERT((Through(window, D.Frames, M.used, most, M.size, size) = D.Done) & (size = M.size)); ASSERT(Same(back, M.plain, size));
+  ASSERT((Through(window, D.Frame, M.used, most, M.size - 1, size) = D.TooLarge) & Same(back, M.plain, size));
+  ASSERT((Zstd.Decompress(Value(M.packed, M.used), Limit, data) = Zstd.Ok) & (data = Value(M.plain, M.size)))
+END Round;
+
+PROCEDURE Rounds;
+VAR k, size: INTEGER;
+BEGIN
+  M.Empty; Abc(0); ASSERT((Through(short, D.Frame, M.used, 0, Limit, size) = D.WindowTooLarge) & (D.WindowNeeded(d) = 3072) & (size = 0));
+  FOR k := 1 TO 20 DO Round(a, 0) END; FOR k := 1 TO 10 DO Round(b, 13) END; FOR k := 1 TO 5 DO Round(c, 27) END;
+  FOR k := 1 TO 2 DO Round(f, 44) END; Round(g, 57); Round(h, 66)
+END Rounds;
+
+(* A frame in M.packed with one byte changed, or cut off: whole and in pieces it fails in the same way at the same place, after the same
+   bytes. A frame with a checksum is not accepted with other content. *)
+PROCEDURE Damage(times: INTEGER; checked: BOOLEAN);
+VAR i, k, n, m, at, was, status, place, size, size2: INTEGER;
+BEGIN
+  n := M.used;
+  FOR k := 1 TO times DO
+    at := Below(n); IF ODD(k) THEN at := Below(40) END; was := M.packed[at]; m := n;
+    IF k MOD 5 = 0 THEN m := at ELSIF k MOD 5 < 3 THEN M.Alter(at, Below(256)) ELSE M.Alter(at, ORD(BITS(was) / {Below(8)})) END;
+    status := Through(h, D.Frame, m, 0, 500000, size); place := D.ErrorAt(d); FOR i := 0 TO size - 1 DO first[i] := back[i] END;
+    ASSERT((Through(h, D.Frame, m, 1 + Below(300), 500000, size2) = status) & (D.ErrorAt(d) = place) & (size2 = size));   (* in pieces *)
+    ASSERT(Same(back, first, size)); IF checked & (status = D.Done) THEN ASSERT((size = M.size) & Same(back, M.plain, size)) END;
+    M.Alter(at, was)
+  END
+END Damage;
+
+(* n bytes for M.plain: copies of earlier parts, from near and far, and random bytes between them. *)
+PROCEDURE Mixed(n: INTEGER);
+VAR i, k, m: INTEGER;
+BEGIN
+  M.Empty; FOR i := 1 TO 1000 DO M.Emit(97 + Below(26)) END;
+  WHILE M.size < n DO
+    m := 4 + Below(60); IF m > n - M.size THEN m := n - M.size END; k := 1 + Below(M.size);
+    FOR i := 1 TO m DO IF i < 4 THEN M.Emit(Below(256)) ELSE M.Emit(M.plain[M.size - k]) END END
+  END
+END Mixed;
+
+(* With the encoder: more than one window, and frames that are damaged. *)
+PROCEDURE Long*;
+VAR value, packed, data: BYTES; i: INTEGER;
+BEGIN
+  Mixed(1400000); value := Value(M.plain, M.size); packed := Zstd.Compress(value); ASSERT(LEN(packed) < LEN(value));
+  ASSERT((Zstd.Decompress(packed, LEN(value), data) = Zstd.Ok) & (data = value));       (* more than one window *)
+  ASSERT((Zstd.Decompress(packed, LEN(value) - 1, data) = Zstd.TooLarge) & (data = value));
+
+  Mixed(20000); packed := Zstd.Compress(Value(M.plain, M.size)); FOR i := 0 TO LEN(packed) - 1 DO M.Byte(packed[i]) END; Damage(600, TRUE);
+  M.Empty; M.Hex(Samples.First); Damage(600, FALSE); M.Empty; M.Hex(Samples.Second); Damage(600, FALSE); M.Empty
+END Long;
+
+(* The decoder alone, with frames made by hand. *)
+PROCEDURE Run*;
+BEGIN Random.Seed(r, 7); Texts; Windows; Failures; Behind; States(8, D.Done); States(9, D.Corrupt); Far; Rounds
+END Run;
+END Whole.

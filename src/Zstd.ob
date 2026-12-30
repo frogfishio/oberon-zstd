@@ -1,0 +1,161 @@
+(*! Do you want to read or make a .zst file that fits into memory? Use Decompress and Compress. For larger data use Zstd.Decoder and
+    Zstd.Encoder. *)
+(** Zstandard (RFC 8878), the format of .zst files and of the zstd command, for whole values of type BYTES. *)
+MODULE Zstd;
+IMPORT S := Zstd.Internal, Bytes, M := Bytes.Managed, D := Zstd.Decoder, E := Zstd.Encoder;
+
+CONST
+  (** Done: `data` holds the complete result. If the frames have checksums, they agree. *)
+  Ok* = S.Ok;
+  (** The limit is negative. *)
+  InvalidRange* = S.InvalidRange;
+  (** The result would be larger than your limit. *)
+  TooLarge* = S.TooLarge;
+  (** The packed data ends too early. *)
+  Truncated* = S.Truncated;
+  (** The data is damaged, or it has another format. *)
+  Corrupt* = S.Corrupt;
+  (** The data needs a dictionary, was written by a zstd before version 0.8, or uses a bit that RFC 8878 reserves. *)
+  Unsupported* = S.Unsupported;
+  (** The data goes on after a complete frame, but no other frame begins there. *)
+  TrailingData* = S.TrailingData;
+  (** The data refers further back than 128 MiB, and the result may be larger than that. Zstd.Decoder reads it with a longer window. *)
+  WindowTooLarge* = S.WindowTooLarge;
+
+  Window = 134217728;   (* LIMITS.md#window-for-whole-values *)
+  Middle = 8388608; Small = 262144;   (* LIMITS.md#window-for-whole-values *)
+
+TYPE
+  Large = POINTER TO RECORD window: ARRAY Window + D.Margin OF BYTE END;
+
+(** What a status means, in words, to show to a person. It knows every status of this library, also those of the streams. In another
+    library the same number means something else. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    Ok: text := "ok"
+  | InvalidRange: text := "an argument is outside its allowed range"
+  | TooLarge: text := "the data is larger than the limit allows"
+  | Truncated: text := "the compressed data ends too early"
+  | Corrupt: text := "the compressed data is damaged or has another format"
+  | Unsupported: text := "the compressed data uses a feature that is not supported"
+  | TrailingData: text := "more bytes follow the end of the compressed data"
+  | WindowTooLarge: text := "the compressed data needs a longer window than allowed"
+  | S.InvalidState: text := "the stream is not open for this call"
+  | S.NeedInput: text := "the stream needs more input"
+  | S.NeedOutput: text := "the stream needs more room for its output"
+  | S.Done: text := "the stream is complete"
+  ELSE text := "unknown status"
+  END
+RETURN text
+END Describe;
+
+(* Hand over the only reference, so that appending can extend the value in place. *)
+PROCEDURE Surrender(VAR value: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := value; value := empty
+RETURN result
+END Surrender;
+
+(* The next part of src. An array takes a whole value at once; a part of one goes byte by byte, which is slower. *)
+PROCEDURE Load(src: BYTES; VAR next: INTEGER; VAR chunk: ARRAY OF BYTE; VAR input: Bytes.Range);
+VAR part: Bytes.Range;
+BEGIN
+  part.start := next; part.count := LEN(src) - next;
+  IF (next = 0) & (part.count <= LEN(chunk)) THEN chunk := src
+  ELSE IF part.count > LEN(chunk) THEN part.count := LEN(chunk) END; ASSERT(M.CopyFrom(src, part, chunk, 0))
+  END;
+  INC(next, part.count); input.start := 0; input.count := part.count
+END Load;
+
+(* Append src[part] to result, by way of `block`, of which `held` bytes wait. Only a whole array becomes BYTES at once. *)
+PROCEDURE Append(src: ARRAY OF BYTE; part: Bytes.Range; VAR block: S.Room; VAR held: INTEGER; VAR result: BYTES);
+VAR at, end, n: INTEGER;
+BEGIN
+  at := part.start; end := part.start + part.count;
+  WHILE at < end DO
+    n := LEN(block) - held; IF n > end - at THEN n := end - at END;
+    S.Fetch(src, at, block, held, n); INC(held, n); INC(at, n);
+    IF held = LEN(block) THEN result := Surrender(result) + BYTES(block); held := 0 END
+  END
+END Append;
+
+(* The result, with what waits in block. *)
+PROCEDURE Whole(block: S.Room; held: INTEGER; VAR result: BYTES): BYTES;
+VAR rest: BYTES;
+BEGIN
+  ASSERT(M.Freeze(block, held, rest) = M.Ok); IF LEN(result) > 0 THEN rest := Surrender(result) + rest END
+RETURN rest
+END Whole;
+
+PROCEDURE Unpack(VAR window, chunk: ARRAY OF BYTE; packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+VAR d: D.Decoder; block: S.Room; status, next, size, held: INTEGER; input, output: Bytes.Range; result: BYTES;
+BEGIN
+  status := D.Open(d, D.Frames, limit); size := LEN(packed); next := 0; held := 0;
+  IF status = S.Ok THEN
+    REPEAT
+      IF input.count = 0 THEN Load(packed, next, chunk, input) END;
+      status := D.Step(d, chunk, input, window, output); Append(window, output, block, held, result)
+    UNTIL (status # S.NeedOutput) & ((status # S.NeedInput) OR (next = size));
+    IF status = S.NeedInput THEN status := D.Finish(d) END;
+    IF status = S.Done THEN data := Whole(block, held, result); status := S.Ok END
+  END
+RETURN status
+END Unpack;
+
+(* A window that is a local variable is faster than one on the heap, and one that is much too large costs time to reserve. A
+   frame says what it needs in its header, so little is done twice. Only if a later frame needs more is everything before it read again. *)
+PROCEDURE UnpackSmall(packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+VAR window: ARRAY Small + D.Margin OF BYTE; chunk: S.Room;
+RETURN Unpack(window, chunk, packed, limit, data)
+END UnpackSmall;
+
+PROCEDURE UnpackMiddle(packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+VAR window: ARRAY Middle + D.Margin OF BYTE; chunk: ARRAY Middle OF BYTE;
+RETURN Unpack(window, chunk, packed, limit, data)
+END UnpackMiddle;
+
+PROCEDURE UnpackLarge(packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+VAR status: INTEGER; p: Large; chunk: ARRAY Middle OF BYTE;
+BEGIN
+  NEW(p); status := WindowTooLarge;   (* also if the heap may not grow so much *)
+  IF p # NIL THEN status := Unpack(p.window, chunk, packed, limit, data); FREE(p) END
+RETURN status
+END UnpackLarge;
+
+(*! Have you used Compress.Gzip? There Decompress reads exactly one member. Here it reads all frames, as Gzip.DecompressAll does. *)
+(** Unpack `packed`, which has to be one or more frames, and join their contents, as the zstd command does. The result may have at
+    most `limit` bytes; otherwise it is TooLarge. A few kilobytes can unpack to gigabytes, so choose the most that you are willing to
+    hold. Skippable frames are skipped.
+
+    `data` is set only after Ok, when everything was read and the checksums agree. The checksum is optional in this format: without
+    one, some damage cannot be noticed. The zstd command writes it, many libraries do not. *)
+PROCEDURE Decompress*(packed: BYTES; limit: INTEGER; VAR data: BYTES): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := UnpackSmall(packed, limit, data);
+  IF status = WindowTooLarge THEN status := UnpackMiddle(packed, limit, data) END;
+  IF status = WindowTooLarge THEN status := UnpackLarge(packed, limit, data) END
+RETURN status
+END Decompress;
+
+(** Pack `data` as one frame with its size and a checksum, as the zstd command does. The same data gives the same frame, as long as the
+    version of this library is the same. Every value can be packed, also an empty one. What cannot be made smaller grows by at
+    most 18 bytes, and by 3 for each block of 128 KiB. *)
+PROCEDURE Compress*(data: BYTES): BYTES;
+VAR e: E.Encoder; chunk, packed, block: S.Room; status, next, held: INTEGER; input, room: Bytes.Range; result: BYTES;
+BEGIN
+  ASSERT(E.Open(e, LEN(data)) = S.Ok); next := 0; held := 0;
+  REPEAT
+    IF input.count = 0 THEN Load(data, next, chunk, input) END;
+    room.start := 0; room.count := LEN(packed); status := E.Step(e, chunk, input, packed, room);
+    room.count := room.start; room.start := 0; Append(packed, room, block, held, result)
+  UNTIL (status = S.NeedInput) & (next = LEN(data));
+  REPEAT
+    room.start := 0; room.count := LEN(packed); status := E.Finish(e, packed, room);
+    room.count := room.start; room.start := 0; Append(packed, room, block, held, result)
+  UNTIL status = S.Done
+RETURN Whole(block, held, result)
+END Compress;
+END Zstd.

@@ -1,0 +1,21 @@
+MODULE Main;
+(* Pack a value, and unpack it again without trusting its size. *)
+IMPORT IO, IO.Console, Text, Zstd;
+
+CONST Limit = 1000000;   (* the most bytes we accept, however few the packed ones are *)
+
+PROCEDURE main(): INTEGER;
+VAR line, packed, data: BYTES; i, status: INTEGER;
+BEGIN
+  FOR i := 1 TO 100 DO line := line + Text.Encode("a red wheel, ") END;
+  packed := Zstd.Compress(line);
+  ASSERT(Console.PrintLine(Text.FromInt(LEN(line)) + (" bytes, packed " + Text.FromInt(LEN(packed)))) = IO.Ok);
+
+  status := Zstd.Decompress(packed, Limit, data);
+  ASSERT(Console.PrintLine(Zstd.Describe(status) + (", bytes: " + Text.FromInt(LEN(data)))) = IO.Ok);   (* ok, bytes: 1300 *)
+
+  (* A limit that is too small is refused, and data keeps its value. *)
+  status := Zstd.Decompress(packed, 10, data);
+  ASSERT((status = Zstd.TooLarge) & (data = line))
+RETURN 0 END main;
+END Main.

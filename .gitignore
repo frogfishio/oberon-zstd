@@ -1,0 +1,14 @@
+/.gritpack/
+/packages/
+*/packages/
+*.bin
+QUALIFICATION.md
+/evidence/
+/*HANDOFF.md
+/observer.*
+/observations/
+/bar.json
+/.observer/
+/gritpack.lock
+build/
+.DS_Store

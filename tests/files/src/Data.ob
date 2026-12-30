@@ -1,0 +1,84 @@
+MODULE Data;
+(* Seeded data of many kinds, to pack. *)
+IMPORT Random;
+
+CONST Size* = 1200000; Kinds* = 9;
+
+TYPE Buffer* = ARRAY Size OF BYTE;
+
+PROCEDURE Below*(VAR r: Random.State; bound: INTEGER): INTEGER;
+VAR x: INTEGER;
+BEGIN ASSERT(Random.Below(r, bound, x))
+RETURN x
+END Below;
+
+(* Fill a[0 .. n) with data of the given kind. *)
+PROCEDURE Make*(VAR r: Random.State; kind, n: INTEGER; VAR a: Buffer);
+CONST Words = "the of and to in is that it was for as with be on not he by are at from his this have or which one you had but all were when we there can an your what some said out if will up other about into them then she many so these would like him has time two more very write go see number no way could people my than first water been call who oil its now find long down day did get come made may part "::bytes;
+VAR i, j, k, w, m, x: INTEGER;
+BEGIN
+  i := 0;
+  IF kind = 0 THEN (* zeros *) WHILE i < n DO a[i] := 0; INC(i) END
+  ELSIF kind = 1 THEN (* noise *) WHILE i < n DO a[i] := Below(r, 256); INC(i) END
+  ELSIF kind = 2 THEN (* words *)
+    WHILE i < n DO
+      j := Below(r, 89); k := 0; w := 0;
+      WHILE k < j DO WHILE Words[w] # 32 DO INC(w) END; INC(w); INC(k) END;
+      REPEAT x := Words[w]; IF i < n THEN a[i] := x; INC(i) END; INC(w) UNTIL x = 32;
+      IF (i < n) & (Below(r, 12) = 0) THEN a[i] := 10; INC(i) END
+    END
+  ELSIF kind = 3 THEN (* records of 16 bytes with a counter and small numbers *)
+    WHILE i < n DO
+      m := i DIV 16;
+      CASE i MOD 16 OF 0: a[i] := m MOD 256 | 1: a[i] := m DIV 256 MOD 256 | 2: a[i] := m DIV 65536 MOD 256
+      | 3 .. 7: a[i] := 0 | 8: a[i] := Below(r, 7) | 9 .. 11: a[i] := 65 + m MOD 5 | 12 .. 15: a[i] := Below(r, 3) END;
+      INC(i)
+    END
+  ELSIF kind = 4 THEN (* few symbols, unevenly *)
+    m := 2 + Below(r, 40);
+    WHILE i < n DO x := Below(r, m); a[i] := Below(r, x + 1); INC(i) END
+  ELSIF kind = 5 THEN (* noise and repeats of earlier parts from any distance *)
+    WHILE i < n DO
+      m := 1 + Below(r, 40); IF Below(r, 20) = 0 THEN m := 1 + Below(r, 5000) END;
+      IF (i > 0) & (Below(r, 3) > 0) THEN
+        x := 1 + Below(r, i); IF Below(r, 2) = 0 THEN x := 1 + x MOD 9 END; IF x > i THEN x := i END;
+        WHILE (m > 0) & (i < n) DO a[i] := a[i - x]; INC(i); DEC(m) END
+      ELSE m := m MOD 20; WHILE (m >= 0) & (i < n) DO a[i] := Below(r, 256); INC(i); DEC(m) END
+      END
+    END
+  ELSIF kind = 6 THEN (* blocks of each kind in turn *)
+    WHILE i < n DO
+      m := 1 + Below(r, 60000); x := Below(r, 4); k := Below(r, 256);
+      WHILE (m > 0) & (i < n) DO
+        IF x = 0 THEN a[i] := k ELSIF x = 1 THEN a[i] := Below(r, 256) ELSIF x = 2 THEN a[i] := 32 + Below(r, 64)
+        ELSE a[i] := Words[i * 7 MOD 300] END;
+        INC(i); DEC(m)
+      END
+    END
+  ELSIF kind = 7 THEN (* one byte, and seldom another *)
+    x := Below(r, 256); WHILE i < n DO a[i] := x; IF Below(r, 3000) = 0 THEN a[i] := Below(r, 256) END; INC(i) END
+  ELSE (* rising numbers of 4 bytes *)
+    x := 0;
+    WHILE i < n DO
+      IF i MOD 4 = 0 THEN INC(x, Below(r, 1000)) END;
+      a[i] := ASR(x, 8 * (i MOD 4)) MOD 256; INC(i)
+    END
+  END
+END Make;
+
+(* A length: often tiny, often next to the size of a block. *)
+PROCEDURE Length*(VAR r: Random.State; most: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  CASE Below(r, 6) OF
+    0: n := Below(r, 21)
+  | 1: n := Below(r, 1000)
+  | 2: n := Below(r, 40000)
+  | 3: n := 131072 * (1 + Below(r, 3)) + Below(r, 3) - 1
+  | 4: n := Below(r, 300000)
+  | 5: n := Below(r, most)
+  END;
+  IF n > most THEN n := most END
+RETURN n
+END Length;
+END Data.

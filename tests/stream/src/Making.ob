@@ -1,0 +1,178 @@
+MODULE Making;
+(* Frames made by hand, from RFC 8878, together with what they have to unpack to. Nothing here comes from the library. *)
+
+IMPORT Text;
+
+CONST Size* = 1500000;
+
+TYPE
+  Buffer* = ARRAY Size OF BYTE;
+  Shares* = ARRAY 64 OF INTEGER;
+
+VAR
+  packed*: Buffer; used*: INTEGER;       (* the frame *)
+  plain*: Buffer; size*: INTEGER;        (* its content *)
+  block: Buffer; length: INTEGER;        (* the block in work, without its header *)
+  value, width: ARRAY 200 OF INTEGER; fields: INTEGER;   (* the bits to come, in the order in which they are read *)
+  r1, r2, r3: INTEGER;                   (* the earlier offsets *)
+
+PROCEDURE Byte*(b: INTEGER);
+BEGIN packed[used] := b; INC(used)
+END Byte;
+
+(* Change what is there already. *)
+PROCEDURE Alter*(at, b: INTEGER);
+BEGIN packed[at] := b
+END Alter;
+
+(* Bytes that are written as pairs of hexadecimal digits. *)
+PROCEDURE Hex*(hex: STRING);
+VAR digits: BYTES; i: INTEGER;
+
+  PROCEDURE Digit(b: INTEGER): INTEGER;
+  RETURN b - 48 - ORD(b > 57) * 39
+  END Digit;
+
+BEGIN digits := Text.Encode(hex); FOR i := 0 TO LEN(digits) DIV 2 - 1 DO Byte(Digit(digits[2 * i]) * 16 + Digit(digits[2 * i + 1])) END
+END Hex;
+
+PROCEDURE Shorten*(n: INTEGER);
+BEGIN used := n
+END Shorten;
+
+PROCEDURE Little*(v, n: INTEGER);
+BEGIN WHILE n > 0 DO Byte(v MOD 256); v := v DIV 256; DEC(n) END
+END Little;
+
+PROCEDURE Empty*;
+BEGIN used := 0; size := 0; length := 0; fields := 0; r1 := 1; r2 := 4; r3 := 8
+END Empty;
+
+(* A frame without size and checksum. `window` is the byte of the header that says how long its window is; 0 is 1 KiB. *)
+PROCEDURE BeginWindow*(window: INTEGER);
+BEGIN Little(0FD2FB528H, 4); Byte(0); Byte(window); r1 := 1; r2 := 4; r3 := 8
+END BeginWindow;
+
+PROCEDURE Begin*;
+BEGIN BeginWindow(0)
+END Begin;
+
+(* The same with a window of 128 KiB, the least that allows the largest blocks. *)
+PROCEDURE BeginLarge*;
+BEGIN BeginWindow(7 * 8)
+END BeginLarge;
+
+PROCEDURE Head*(kind, n: INTEGER; last: BOOLEAN);
+BEGIN Little(ORD(last) + 2 * kind + 8 * n, 3)
+END Head;
+
+PROCEDURE Put*(b: INTEGER);
+BEGIN block[length] := b; INC(length)
+END Put;
+
+(* Change the first byte of the block in work: another kind of literals. *)
+PROCEDURE Turn*(by: INTEGER);
+BEGIN block[0] := block[0] + by
+END Turn;
+
+(* Write the block in work as a compressed one, and begin the next. *)
+PROCEDURE Close*(last: BOOLEAN);
+VAR i: INTEGER;
+BEGIN Head(2, length, last); FOR i := 0 TO length - 1 DO Byte(block[i]) END; length := 0
+END Close;
+
+PROCEDURE Emit*(b: INTEGER);
+BEGIN plain[size] := b; INC(size)
+END Emit;
+
+(* n literals as they are: a, b, c ... from `first` on. *)
+PROCEDURE Letters*(first, n: INTEGER);
+VAR i: INTEGER;
+BEGIN Put(n * 8); FOR i := 0 TO n - 1 DO Put(first + i) END
+END Letters;
+
+PROCEDURE Field*(v, n: INTEGER);
+BEGIN value[fields] := v; width[fields] := n; INC(fields)
+END Field;
+
+(* Write the fields so that a reader from the end finds them in order: the last one first, the lowest bit first, then a 1 as the mark. *)
+PROCEDURE Bits*;
+VAR i, k, b, at: INTEGER;
+
+  PROCEDURE Bit(v: INTEGER);
+  BEGIN b := b + v * ASR(256, 8 - at); INC(at); IF at = 8 THEN Put(b); b := 0; at := 0 END
+  END Bit;
+
+BEGIN
+  b := 0; at := 0;
+  FOR i := fields - 1 TO 0 BY -1 DO FOR k := 0 TO width[i] - 1 DO Bit(ASR(value[i], k) MOD 2) END END;
+  Bit(1); IF at > 0 THEN Put(b) END; fields := 0
+END Bits;
+
+PROCEDURE Highest(x: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; WHILE x > 1 DO x := x DIV 2; INC(n) END
+RETURN n
+END Highest;
+
+(* The content that a sequence stands for: section 3.1.1.5 of the standard, word by word. *)
+PROCEDURE Model*(first, literals, offset, match: INTEGER);
+VAR i, distance: INTEGER;
+BEGIN
+  FOR i := 0 TO literals - 1 DO Emit(first + i) END;
+  IF offset > 3 THEN distance := offset - 3; r3 := r2; r2 := r1; r1 := distance
+  ELSIF literals > 0 THEN
+    IF offset = 1 THEN distance := r1 ELSIF offset = 2 THEN distance := r2; r2 := r1; r1 := distance
+    ELSE distance := r3; r3 := r2; r2 := r1; r1 := distance END
+  ELSE
+    IF offset = 1 THEN distance := r2; r2 := r1; r1 := distance ELSIF offset = 2 THEN distance := r3; r3 := r2; r2 := r1; r1 := distance
+    ELSE distance := r1 - 1; r3 := r2; r2 := r1; r1 := distance END
+  END;
+  FOR i := 1 TO match DO Emit(plain[size - distance]) END
+END Model;
+
+(* A block with one sequence whose three codes are given by one byte each: up to 15 literals, an offset value of 1 or more, which counts
+   as in the standard, and a match of 3 to 34 bytes, or of 131 and more. Then `rest` more literals, at most 31 with the first ones. *)
+PROCEDURE One*(first, literals, offset, match, rest: INTEGER; last: BOOLEAN);
+VAR i, code, long: INTEGER;
+BEGIN
+  Letters(first, literals + rest); Put(1); Put(54H); code := Highest(offset);
+  Put(literals); Put(code); long := 0; IF match < 35 THEN Put(match - 3) ELSE long := Highest(match - 3); Put(long + 36) END;
+  Field(offset - LSL(1, code), code); IF long > 0 THEN Field(match - 3 - LSL(1, long), long) END; Bits; Close(last);
+  Model(first, literals, offset, match); FOR i := 0 TO rest - 1 DO Emit(first + literals + i) END
+END One;
+
+(* The distance that an offset value would mean now; 0 or less is not allowed. *)
+PROCEDURE Distance*(literals, offset: INTEGER): INTEGER;
+VAR d: INTEGER;
+BEGIN
+  IF offset > 3 THEN d := offset - 3
+  ELSE
+    IF literals = 0 THEN INC(offset) END;
+    IF offset = 1 THEN d := r1 ELSIF offset = 2 THEN d := r2 ELSIF offset = 3 THEN d := r3 ELSE d := r1 - 1 END
+  END
+RETURN d
+END Distance;
+
+(* The description of an FSE table: section 4.1.1. shares[i] is -1 for less than one; they add up to 2^log. *)
+PROCEDURE Table*(shares: Shares; log: INTEGER);
+VAR b, at, i, left, v, n, low, zeros: INTEGER;
+
+  PROCEDURE Low(v, n: INTEGER);
+  BEGIN WHILE n > 0 DO b := b + v MOD 2 * LSL(1, at); INC(at); IF at = 8 THEN Put(b); b := 0; at := 0 END; v := v DIV 2; DEC(n) END
+  END Low;
+
+BEGIN
+  b := 0; at := 0; Low(log - 5, 4); left := LSL(1, log); i := 0;
+  WHILE left > 0 DO
+    v := shares[i] + 1; n := Highest(left + 1) + 1; low := LSL(1, n) - 1 - (left + 1);
+    IF v < low THEN Low(v, n - 1) ELSIF v < LSL(1, n - 1) THEN Low(v, n) ELSE Low(v + low, n) END;
+    IF shares[i] < 0 THEN DEC(left) ELSE DEC(left, shares[i]) END; INC(i);
+    IF v = 1 THEN
+      zeros := 0; WHILE shares[i] = 0 DO INC(i); INC(zeros) END;
+      WHILE zeros >= 3 DO Low(3, 2); DEC(zeros, 3) END; Low(zeros, 2)
+    END
+  END;
+  IF at > 0 THEN Put(b) END
+END Table;
+END Making.

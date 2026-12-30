@@ -1,0 +1,293 @@
+(** Internal: what Zstd, Zstd.Decoder and Zstd.Encoder share. Programs use those. This module may change in any version. *)
+MODULE Zstd.Internal;
+IMPORT SYSTEM;
+
+CONST
+  (* The statuses. 0 to 10 mean the same in @oberon/compress. *)
+  Ok* = 0; InvalidRange* = 1; TooLarge* = 2; Truncated* = 3; Corrupt* = 4; Unsupported* = 5; TrailingData* = 6;
+  InvalidState* = 7; NeedInput* = 8; NeedOutput* = 9; Done* = 10; WindowTooLarge* = 11;
+
+  (* RFC 8878: LIMITS.md#fixed-by-the-standard *)
+  MaxBlock* = 131072;                     (* section 3.1.1.2.4 *)
+  LengthCodes* = 36; MatchCodes* = 53; OffsetCodes* = 32;   (* LIMITS.md#fixed-by-the-standard *)
+  MostStates* = 512;                      (* literals and match lengths have at most 2^9 states, offsets 2^8 *)   (* LIMITS.md#fixed-by-the-standard *)
+  HuffmanBits* = 11; HuffmanCells* = 2048;   (* LIMITS.md#fixed-by-the-standard *)
+
+  (* The kinds of a code: what its symbols stand for. *)
+  Lengths* = 0; Offsets* = 1; Matches* = 2; Plain* = 3;
+
+  (* A cell of an FSE table in one INTEGER: how many bits the next state takes (4 bits), how many extra bits the symbol has (5 bits),
+     the least next state (10 bits), and above them the least value of the symbol. *)
+  ExtraAt* = 16; StateAt* = 512; ValueAt* = 524288;
+
+  Prime1 = SYSTEM.VAL(UINT64, -7046029288634856825); Prime2 = SYSTEM.VAL(UINT64, -4417276706812531889);
+  Prime3 = SYSTEM.VAL(UINT64, 1609587929392839161); Prime4 = SYSTEM.VAL(UINT64, -8796714831421723037);
+  Prime5 = SYSTEM.VAL(UINT64, 2870177450012600261);
+  Stripe = 32;   (* LIMITS.md#fixed-by-the-standard *)
+  Far = 1000000000000H;                  (* no array is so long: LIMITS.md#whole-words *)
+
+TYPE
+  (* A block, packed or not, and room for a few bytes before and after it. *)
+  Room* = ARRAY MaxBlock + 64 OF BYTE;
+  Cells* = ARRAY MostStates OF INTEGER;
+  Counts* = ARRAY 256 OF INTEGER;         (* the share of each symbol; -1 stands for less than one *)   (* LIMITS.md#fixed-by-the-standard *)
+
+  (* XXH64 with seed 0. *)
+  Hash* = RECORD
+    v1, v2, v3, v4: UINT64; total, held: INTEGER; rest: ARRAY Stripe OF BYTE
+  END;
+
+VAR
+  lengthBase*, lengthBits*: ARRAY LengthCodes OF INTEGER;
+  matchBase*, matchBits*: ARRAY MatchCodes OF INTEGER;
+  standard*: ARRAY 3 OF Cells;            (* the tables of the predefined shares, by kind *)   (* LIMITS.md#fixed-by-the-standard *)
+  standardLog*: ARRAY 3 OF INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+
+(* The predefined shares of RFC 8878, section 3.1.1.3.2.2, each as a digit one higher, so that 0 stands for less than one. *)
+PROCEDURE Predefined*(kind: INTEGER; VAR counts: Counts; VAR symbols, log: INTEGER);
+CONST L = "543333333333322233333333343222220000"::bytes;
+      O = "22222233322222222222222200000"::bytes;
+      M = "25433333322222222222222222222222222222222222220000000"::bytes;
+VAR i: INTEGER;
+BEGIN
+  IF kind = Lengths THEN symbols := LEN(L); log := 6; FOR i := 0 TO LEN(L) - 1 DO counts[i] := L[i] - 49 END
+  ELSIF kind = Offsets THEN symbols := LEN(O); log := 5; FOR i := 0 TO LEN(O) - 1 DO counts[i] := O[i] - 49 END
+  ELSE symbols := LEN(M); log := 6; FOR i := 0 TO LEN(M) - 1 DO counts[i] := M[i] - 49 END
+  END
+END Predefined;
+
+(** The place of the highest bit that is set in x > 0. *)
+PROCEDURE Highest*(x: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := 0;
+  IF x >= 100000000H THEN x := ASR(x, 32); n := 32 END;   (* LIMITS.md#whole-words *)
+  IF x >= 10000H THEN x := ASR(x, 16); INC(n, 16) END;   (* LIMITS.md#whole-words *)
+  IF x >= 100H THEN x := ASR(x, 8); INC(n, 8) END;   (* LIMITS.md#whole-words *)
+  IF x >= 10H THEN x := ASR(x, 4); INC(n, 4) END;   (* LIMITS.md#whole-words *)
+  IF x >= 4 THEN x := ASR(x, 2); INC(n, 2) END;   (* LIMITS.md#whole-words *)
+  IF x >= 2 THEN INC(n) END   (* LIMITS.md#whole-words *)
+RETURN n
+END Highest;
+
+(** The upper part of a cell, for symbol s of this kind. *)
+PROCEDURE Meaning*(kind, s: INTEGER): INTEGER;
+VAR m: INTEGER;
+BEGIN
+  IF kind = Lengths THEN m := lengthBase[s] * ValueAt + lengthBits[s] * ExtraAt
+  ELSIF kind = Offsets THEN m := LSL(1, s) * ValueAt + s * ExtraAt
+  ELSIF kind = Matches THEN m := matchBase[s] * ValueAt + matchBits[s] * ExtraAt
+  ELSE m := s * ValueAt
+  END
+RETURN m
+END Meaning;
+
+(** The symbol of each state: RFC 8878, section 4.1.1. The counts add up to 2^log, where -1 counts as 1. *)
+PROCEDURE Spread*(counts: Counts; symbols, log: INTEGER; VAR symbolOf: ARRAY OF BYTE);
+VAR size, high, step, at, s, i, n: INTEGER;
+BEGIN
+  size := LSL(1, log); high := size - 1; step := size DIV 2 + size DIV 8 + 3; at := 0;
+  FOR s := 0 TO symbols - 1 DO
+    IF counts[s] = -1 THEN symbolOf[high] := s; DEC(high) END
+  END;
+  FOR s := 0 TO symbols - 1 DO
+    n := counts[s];
+    FOR i := 1 TO n DO
+      symbolOf[at] := s;
+      REPEAT at := (at + step) MOD size UNTIL at <= high
+    END
+  END;
+  ASSERT(at = 0)
+END Spread;
+
+(** The table to read a code with these counts. *)
+PROCEDURE Build*(kind: INTEGER; counts: Counts; symbols, log: INTEGER; VAR cells: ARRAY OF INTEGER);
+VAR size, i, s, x, bits: INTEGER; symbolOf: ARRAY MostStates OF BYTE; next: ARRAY 256 OF INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  Spread(counts, symbols, log, symbolOf); size := LSL(1, log);
+  FOR s := 0 TO symbols - 1 DO next[s] := ABS(counts[s]) END;
+  FOR i := 0 TO size - 1 DO
+    s := symbolOf[i]; x := next[s]; INC(next[s]);
+    bits := log - Highest(x);
+    cells[i] := Meaning(kind, s) + (LSL(x, bits) - size) * StateAt + bits
+  END
+END Build;
+
+(* XXH64, after the public description of the algorithm. *)
+
+(* The test makes the compiler leave out those for each index, see Zstd.Decoder. *)
+PROCEDURE Word(src: Room; at: INTEGER): INTEGER;
+VAR w: INTEGER;
+BEGIN
+  IF (at >= 0) & (at <= LEN(src) - 8) THEN
+    w := ORD(BITS(src[at]) + BITS(LSL(src[at + 1], 8)) + BITS(LSL(src[at + 2], 16)) + BITS(LSL(src[at + 3], 24))
+             + BITS(LSL(src[at + 4], 32)) + BITS(LSL(src[at + 5], 40)) + BITS(LSL(src[at + 6], 48)) + BITS(LSL(src[at + 7], 56)))
+  ELSE w := 0
+  END
+RETURN w
+END Word;
+
+(* From and to the arrays of the caller, whose length is open.
+
+   The compiler tests each index with one unsigned comparison. Where the program has just made that very comparison, it leaves its own
+   one out, and then it copies in blocks. Fits is that comparison. It only holds with sums that cannot overflow, hence Far, and with
+   lengths in local variables, hence the procedures on two levels. *)
+PROCEDURE Fits(at: INTEGER; length: UINT64): BOOLEAN;
+RETURN SYSTEM.VAL(UINT64, at) < length
+END Fits;
+
+PROCEDURE FetchBytes(src: ARRAY OF BYTE; from: INTEGER; VAR dst: Room; to, n: INTEGER);
+VAR i, j, k, w: INTEGER; length: UINT64;
+BEGIN
+  length := SYSTEM.VAL(UINT64, LEN(src)); k := 0;
+  WHILE k < n DO
+    i := from MOD Far + k MOD Far; j := to MOD Far + k MOD Far;
+    IF (n - k >= 8) & Fits(i + 7, length) & (j <= LEN(dst) - 8) THEN
+      w := ORD(BITS(src[i]) + BITS(LSL(src[i + 1], 8)) + BITS(LSL(src[i + 2], 16)) + BITS(LSL(src[i + 3], 24))
+               + BITS(LSL(src[i + 4], 32)) + BITS(LSL(src[i + 5], 40)) + BITS(LSL(src[i + 6], 48)) + BITS(LSL(src[i + 7], 56)));
+      dst[j] := w MOD 256; dst[j + 1] := ASR(w, 8) MOD 256; dst[j + 2] := ASR(w, 16) MOD 256; dst[j + 3] := ASR(w, 24) MOD 256;
+      dst[j + 4] := ASR(w, 32) MOD 256; dst[j + 5] := ASR(w, 40) MOD 256; dst[j + 6] := ASR(w, 48) MOD 256; dst[j + 7] := ASR(w, 56) MOD 256;
+      INC(k, 8)
+    ELSE
+      IF Fits(i, length) THEN dst[j] := src[i] END; INC(k)
+    END
+  END
+END FetchBytes;
+
+(** Copy src[from .. from + n) to dst[to ..). *)
+PROCEDURE Fetch*(src: ARRAY OF BYTE; from: INTEGER; VAR dst: Room; to, n: INTEGER);
+BEGIN FetchBytes(src, from, dst, to, n)
+END Fetch;
+
+PROCEDURE DeliverBytes(src: Room; from: INTEGER; VAR dst: ARRAY OF BYTE; to, n: INTEGER);
+VAR j, k, w: INTEGER; length: UINT64;
+BEGIN
+  length := SYSTEM.VAL(UINT64, LEN(dst)); k := 0;
+  WHILE k < n DO
+    j := to MOD Far + k MOD Far;
+    IF (n - k >= 8) & Fits(j + 7, length) THEN
+      w := Word(src, from + k);
+      dst[j] := w MOD 256; dst[j + 1] := ASR(w, 8) MOD 256; dst[j + 2] := ASR(w, 16) MOD 256; dst[j + 3] := ASR(w, 24) MOD 256;
+      dst[j + 4] := ASR(w, 32) MOD 256; dst[j + 5] := ASR(w, 40) MOD 256; dst[j + 6] := ASR(w, 48) MOD 256; dst[j + 7] := ASR(w, 56) MOD 256;
+      INC(k, 8)
+    ELSE
+      IF Fits(j, length) THEN dst[j] := src[from + k] END; INC(k)
+    END
+  END
+END DeliverBytes;
+
+(** Copy src[from .. from + n) to dst[to ..). *)
+PROCEDURE Deliver*(src: Room; from: INTEGER; VAR dst: ARRAY OF BYTE; to, n: INTEGER);
+BEGIN DeliverBytes(src, from, dst, to, n)
+END Deliver;
+
+PROCEDURE Rest(h: Hash; at, n: INTEGER): INTEGER;
+VAR i, w: INTEGER;
+BEGIN w := 0; FOR i := at + n - 1 TO at BY -1 DO w := LSL(w, 8) + h.rest[i] END
+RETURN w
+END Rest;
+
+PROCEDURE Round(v: UINT64; word: INTEGER): UINT64;
+RETURN SYSTEM.MUL64(SYSTEM.ROL64(SYSTEM.ADD64(v, SYSTEM.MUL64(SYSTEM.VAL(UINT64, word), Prime2)), 31), Prime1)
+END Round;
+
+PROCEDURE Xor(a, b: UINT64): UINT64;
+RETURN SYSTEM.VAL(UINT64, ORD(BITS(SYSTEM.VAL(INTEGER, a)) / BITS(SYSTEM.VAL(INTEGER, b))))
+END Xor;
+
+PROCEDURE Right(a: UINT64; n: INTEGER): UINT64;
+RETURN SYSTEM.VAL(UINT64, ORD(BITS(ASR(SYSTEM.VAL(INTEGER, a), n)) * {0 .. 63 - n}))
+END Right;
+
+PROCEDURE ResetHash*(VAR h: Hash);
+BEGIN
+  h.v1 := SYSTEM.ADD64(Prime1, Prime2); h.v2 := Prime2; h.v3 := SYSTEM.VAL(UINT64, 0);
+  h.v4 := SYSTEM.SUB64(SYSTEM.VAL(UINT64, 0), Prime1); h.total := 0; h.held := 0
+END ResetHash;
+
+(* Four words at a time. *)
+PROCEDURE Stripes(VAR h: Hash; src: Room; start, count: INTEGER);
+VAR v1, v2, v3, v4: UINT64; at, i: INTEGER;
+BEGIN
+  v1 := h.v1; v2 := h.v2; v3 := h.v3; v4 := h.v4; at := start;
+  FOR i := 1 TO count DO
+    v1 := Round(v1, Word(src, at)); v2 := Round(v2, Word(src, at + 8));
+    v3 := Round(v3, Word(src, at + 16)); v4 := Round(v4, Word(src, at + 24)); INC(at, Stripe)
+  END;
+  h.v1 := v1; h.v2 := v2; h.v3 := v3; h.v4 := v4
+END Stripes;
+
+(** Go on with src[0 .. count). *)
+PROCEDURE UpdateHash*(VAR h: Hash; src: Room; count: INTEGER);
+VAR at, n: INTEGER;
+BEGIN
+  INC(h.total, count); at := 0;
+  IF h.held > 0 THEN
+    WHILE (at < count) & (h.held < Stripe) DO h.rest[h.held] := src[at]; INC(h.held); INC(at) END;
+    IF h.held = Stripe THEN
+      h.v1 := Round(h.v1, Rest(h, 0, 8)); h.v2 := Round(h.v2, Rest(h, 8, 8));
+      h.v3 := Round(h.v3, Rest(h, 16, 8)); h.v4 := Round(h.v4, Rest(h, 24, 8)); h.held := 0
+    END
+  END;
+  n := (count - at) DIV Stripe;
+  IF n > 0 THEN Stripes(h, src, at, n); INC(at, n * Stripe) END;
+  WHILE at < count DO h.rest[h.held] := src[at]; INC(h.held); INC(at) END
+END UpdateHash;
+
+(** The lowest 32 bits of the hash, which is what a frame holds. *)
+PROCEDURE HashValue*(h: Hash): INTEGER;
+VAR x: UINT64; at: INTEGER;
+
+  PROCEDURE Merge(v: UINT64);
+  BEGIN x := SYSTEM.ADD64(SYSTEM.MUL64(Xor(x, Round(SYSTEM.VAL(UINT64, 0), SYSTEM.VAL(INTEGER, v))), Prime1), Prime4)
+  END Merge;
+
+BEGIN
+  IF h.total >= Stripe THEN
+    x := SYSTEM.ADD64(SYSTEM.ADD64(SYSTEM.ROL64(h.v1, 1), SYSTEM.ROL64(h.v2, 7)),
+                      SYSTEM.ADD64(SYSTEM.ROL64(h.v3, 12), SYSTEM.ROL64(h.v4, 18)));
+    Merge(h.v1); Merge(h.v2); Merge(h.v3); Merge(h.v4)
+  ELSE x := Prime5
+  END;
+  x := SYSTEM.ADD64(x, SYSTEM.VAL(UINT64, h.total)); at := 0;
+  WHILE h.held - at >= 8 DO   (* LIMITS.md#fixed-by-the-standard *)
+    x := Xor(x, Round(SYSTEM.VAL(UINT64, 0), Rest(h, at, 8))); INC(at, 8);
+    x := SYSTEM.ADD64(SYSTEM.MUL64(SYSTEM.ROL64(x, 27), Prime1), Prime4)
+  END;
+  IF h.held - at >= 4 THEN   (* LIMITS.md#fixed-by-the-standard *)
+    x := Xor(x, SYSTEM.MUL64(SYSTEM.VAL(UINT64, Rest(h, at, 4)), Prime1)); INC(at, 4);
+    x := SYSTEM.ADD64(SYSTEM.MUL64(SYSTEM.ROL64(x, 23), Prime2), Prime3)
+  END;
+  WHILE at < h.held DO
+    x := Xor(x, SYSTEM.MUL64(SYSTEM.VAL(UINT64, Rest(h, at, 1)), Prime5)); INC(at);
+    x := SYSTEM.MUL64(SYSTEM.ROL64(x, 11), Prime1)
+  END;
+  x := SYSTEM.MUL64(Xor(x, Right(x, 33)), Prime2);
+  x := SYSTEM.MUL64(Xor(x, Right(x, 29)), Prime3);
+  x := Xor(x, Right(x, 32))
+RETURN SYSTEM.VAL(INTEGER, x) MOD 100000000H
+END HashValue;
+
+(* How many extra bits each code has: a letter for each, "A" for none. RFC 8878, section 3.1.1.3.2.1.1. The least value of a code is
+   that of the code before it, and as many more as that code can say. *)
+PROCEDURE Fill;
+CONST L = "AAAAAAAAAAAAAAAABBBBCCDDEGHIJKLMNOPQ"::bytes;
+      M = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBBBCCDDEEFHIJKLMNOPQ"::bytes;
+VAR i, base, symbols, log: INTEGER; counts: Counts;
+BEGIN
+  base := 0;
+  FOR i := 0 TO LengthCodes - 1 DO
+    lengthBits[i] := L[i] - 65; lengthBase[i] := base; INC(base, LSL(1, lengthBits[i]))
+  END;
+  base := 3;
+  FOR i := 0 TO MatchCodes - 1 DO
+    matchBits[i] := M[i] - 65; matchBase[i] := base; INC(base, LSL(1, matchBits[i]))
+  END;
+  ASSERT((lengthBase[LengthCodes - 1] = 65536) & (matchBase[MatchCodes - 1] = 65539));
+  FOR i := Lengths TO Matches DO
+    Predefined(i, counts, symbols, log); Build(i, counts, symbols, log, standard[i]); standardLog[i] := log
+  END
+END Fill;
+
+BEGIN Fill
+END Zstd.Internal.

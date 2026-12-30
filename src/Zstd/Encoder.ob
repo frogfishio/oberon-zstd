@@ -1,0 +1,420 @@
+(*! Is the data in memory anyway? Then Zstd.Compress is one call. Take this for data that arrives in pieces, or for a program without
+    a heap. *)
+(** Write Zstandard data (RFC 8878) piece by piece, without a heap.
+
+    Call Open, then Step with your data and with an array for the packed data, as often as there is more. Then call Finish until it
+    returns Done. A Bytes.Range is a part of an array: `start` is the index of its first byte, `count` the number of bytes.
+    The frame has a checksum. Its window is 512 KiB, so that every reader has room for it. *)
+MODULE Zstd.Encoder;
+IMPORT I := Zstd.Internal, C := Zstd.Codes, Bytes;
+
+CONST
+  (** Open: the stream is ready. *)
+  Ok* = I.Ok;
+  (** A range outside its array, or more or fewer bytes than Open was told. Nothing has changed. *)
+  InvalidRange* = I.InvalidRange;
+  (** The stream was never opened, or Finish has ended it. Nothing has changed. *)
+  InvalidState* = I.InvalidState;
+  (** Step has taken all of `input`. Offer more, or call Finish if there is none. *)
+  NeedInput* = I.NeedInput;
+  (** `room` is full. Empty it, and call again with the rest of `input`. *)
+  NeedOutput* = I.NeedOutput;
+  (** Finish: the frame is complete. *)
+  Done* = I.Done;
+
+  (** Open: the number of bytes is not known. *)
+  Unknown* = -1;
+
+  WindowLog = 19; Window = 524288; Heads = 65536; HeadBits = 16;   (* LIMITS.md#search-for-repeats *)
+  Tries = 4; MinMatch = 4; Good = 64; Stride = 16; Known = 1000;   (* LIMITS.md#search-for-repeats *)
+
+  Closed = 0; Writing = 1; Ending = 2; Ended = 3;
+
+TYPE
+  Data = ARRAY 2 * Window + 64 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+
+  (** One stream. Open it first. It can be used again with Open and needs no closing. It holds all that it can repeat, too much for
+      most stacks, so keep it in a module variable. *)
+  Encoder* = RECORD
+    state: INTEGER;
+    size, taken: INTEGER; begun: BOOLEAN;       (* bytes announced, or -1, and taken so far; is the header written? *)
+    hash: I.Hash;
+    data: Data; start, end: INTEGER;            (* the block in work is data[start .. end); what comes before can be repeated *)
+    heads: ARRAY Heads OF UINT32; chain: ARRAY Window OF UINT32;   (* places in data, one higher; 0 is none *)
+    shift, fifth: INTEGER;                             (* 2^(32 - shift) heads are in use *)
+    out: I.Room; from, to: INTEGER;             (* packed, but not handed over: out[from .. to) *)
+    r1, r2, r3: INTEGER;                        (* the earlier offsets of the reader *)
+    literals: I.Room; many: INTEGER;            (* first the block itself as it arrives, then its literals *)
+    count: INTEGER; lengths, offsets, matches: C.Column
+  END;
+
+(* Four bytes, and eight, from `at`. *)
+PROCEDURE Word(a: Data; at: INTEGER): INTEGER;
+VAR w: INTEGER;
+BEGIN
+  IF (at >= 0) & (at <= LEN(a) - 8) THEN
+    w := ORD(BITS(a[at]) + BITS(LSL(a[at + 1], 8)) + BITS(LSL(a[at + 2], 16)) + BITS(LSL(a[at + 3], 24))
+             + BITS(LSL(a[at + 4], 32)) + BITS(LSL(a[at + 5], 40)) + BITS(LSL(a[at + 6], 48)) + BITS(LSL(a[at + 7], 56)))
+  ELSE w := 0
+  END
+RETURN w
+END Word;
+
+(* Copy data[from .. from + n) to block[to ..). It may write up to 7 bytes more. *)
+PROCEDURE Take(data: Data; from: INTEGER; VAR block: I.Room; to, n: INTEGER);
+VAR w, i, at: INTEGER;
+BEGIN
+  i := 0;
+  WHILE i < n DO
+    w := Word(data, from + i); at := to + i; INC(i, 8);
+    IF (at >= 0) & (at <= LEN(block) - 8) THEN   (* LIMITS.md#whole-words *)
+      block[at] := w MOD 256; block[at + 1] := ASR(w, 8) MOD 256; block[at + 2] := ASR(w, 16) MOD 256; block[at + 3] := ASR(w, 24) MOD 256;
+      block[at + 4] := ASR(w, 32) MOD 256; block[at + 5] := ASR(w, 40) MOD 256; block[at + 6] := ASR(w, 48) MOD 256; block[at + 7] := ASR(w, 56) MOD 256
+    END
+  END
+END Take;
+
+(* Copy block[0 .. n) to data[to ..). It may write up to 7 bytes more. *)
+PROCEDURE Keep(block: I.Room; VAR data: Data; to, n: INTEGER);
+VAR i, at: INTEGER;
+BEGIN
+  i := 0;
+  WHILE i < n DO
+    at := to + i;
+    IF (i >= 0) & (i <= LEN(block) - 8) & (at >= 0) & (at <= LEN(data) - 8) THEN   (* LIMITS.md#whole-words *)
+      data[at] := block[i]; data[at + 1] := block[i + 1]; data[at + 2] := block[i + 2]; data[at + 3] := block[i + 3];
+      data[at + 4] := block[i + 4]; data[at + 5] := block[i + 5]; data[at + 6] := block[i + 6]; data[at + 7] := block[i + 7]
+    END;
+    INC(i, 8)
+  END
+END Keep;
+
+(* How many bytes from p on are the same as from q < p on, up to `end`. *)
+PROCEDURE Common(a: Data; q, p, end: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := 0;
+  WHILE (p + n + 8 <= end) & (Word(a, p + n) = Word(a, q + n)) DO INC(n, 8) END;
+  WHILE (p + n < end) & (a[p + n] = a[q + n]) DO INC(n) END
+RETURN n
+END Common;
+
+(* The head for the 5 bytes at w, or for 4 if fifth is 0, out of 2^(32 - shift). *)
+PROCEDURE Slot(w, shift, fifth: INTEGER): INTEGER;
+RETURN ASR((w MOD 100000000H * 506832829 + ASR(w, 32) MOD 256 * fifth) MOD 100000000H, shift)
+END Slot;
+
+(* What a repeat is worth, about in quarters of a byte: its length, less what its distance costs. *)
+PROCEDURE Worth(length, distance: INTEGER): INTEGER;
+RETURN 4 * length - I.Highest(distance)
+END Worth;
+
+(* Remember the place p. *)
+PROCEDURE Note(VAR e: Encoder; p: INTEGER);
+VAR h: INTEGER;
+BEGIN h := Slot(Word(e.data, p), e.shift, e.fifth); e.chain[p MOD Window] := e.heads[h]; e.heads[h] := p + 1
+END Note;
+
+(* The best repeat for the bytes from p on, among the last offset and the newest places with the same four bytes; `worth` 0 without. *)
+PROCEDURE Find(VAR e: Encoder; p, end: INTEGER; VAR length, distance, worth: INTEGER);
+VAR q, n, left, w, word, four, more: INTEGER;
+BEGIN
+  length := 0; distance := 0; worth := 0; word := Word(e.data, p); four := word MOD 100000000H;
+  IF e.r1 <= p THEN
+    IF Word(e.data, p - e.r1) MOD 100000000H = four THEN
+      length := Common(e.data, p - e.r1, p, end); distance := e.r1; worth := 4 * length + 1
+    END
+  END;
+  q := e.heads[Slot(word, e.shift, e.fifth)] - 1; left := Tries;
+  more := 0; IF length >= MinMatch THEN more := length - 3; four := Word(e.data, p + more) MOD 100000000H END;
+  WHILE (left > 0) & (q >= 0) & (p - q <= Window) DO
+    IF (q < p) & (Word(e.data, q + more) MOD 100000000H = four) THEN   (* only a longer one is of use *)
+      n := Common(e.data, q, p, end); w := Worth(n, p - q);
+      IF w > worth THEN
+        length := n; distance := p - q; worth := w;
+        IF n >= MinMatch THEN more := n - 3; four := Word(e.data, p + more) MOD 100000000H END
+      END
+    END;
+    n := e.chain[q MOD Window] - 1; IF n >= q THEN q := -1 ELSE q := n END; DEC(left)
+  END;
+  IF length < MinMatch THEN worth := 0 END
+END Find;
+
+(* The offset as the reader will understand it, and the change of the earlier offsets that it makes. *)
+PROCEDURE Name(VAR r1, r2, r3: INTEGER; literals, distance: INTEGER): INTEGER;
+VAR name, k: INTEGER;
+BEGIN
+  k := ORD(literals = 0); name := distance + 3;
+  IF (k = 0) & (distance = r1) THEN name := 1
+  ELSE
+    IF distance = r2 THEN name := 2 - k; r2 := r1
+    ELSIF distance = r3 THEN name := 3 - k; r3 := r2; r2 := r1
+    ELSE IF (k = 1) & (distance = r1 - 1) THEN name := 3 END; r3 := r2; r2 := r1
+    END;
+    r1 := distance
+  END
+RETURN name
+END Name;
+
+(* Divide the block into literals and repeats. *)
+PROCEDURE Search(VAR e: Encoder);
+VAR p, end, anchor, length, distance, worth, length2, distance2, worth2, i, last: INTEGER;
+BEGIN
+  e.count := 0; e.many := 0; p := e.start; anchor := p; end := e.end; last := end - 8;
+  WHILE (p <= last) & (e.count < C.Most) DO
+    Find(e, p, end, length, distance, worth); Note(e, p);
+    IF worth = 0 THEN
+      (* Where nothing is found, look at fewer places. All of them are remembered, so that what repeats later is found, and the loop
+         below goes back to where it began. The steps go round from 1 to 16: with any fixed one, records of some length are missed. *)
+      i := p + 1 + ASR(p - anchor, 8) MOD Stride; INC(p); WHILE (p < i) & (p <= last) DO Note(e, p); INC(p) END
+    ELSE
+      worth2 := worth;
+      WHILE (worth2 > 0) & (p < last) & (length < Good) DO   (* does a better one begin at the next byte? *)
+        Find(e, p + 1, end, length2, distance2, worth2);
+        IF worth2 > worth + 4 THEN INC(p); Note(e, p); length := length2; distance := distance2; worth := worth2 ELSE worth2 := 0 END
+      END;
+      i := p + 1;   (* the first place that is not remembered yet *)
+      WHILE (p > anchor) & (p - distance > 0) & (e.data[p - 1] = e.data[p - distance - 1]) DO DEC(p); INC(length) END;
+      Take(e.data, anchor, e.literals, e.many, p - anchor); INC(e.many, p - anchor);
+      e.lengths[e.count] := p - anchor; e.matches[e.count] := length; e.offsets[e.count] := Name(e.r1, e.r2, e.r3, p - anchor, distance); INC(e.count);
+      INC(p, length); anchor := p; IF i < p - Known THEN i := p - Known END;
+      WHILE (i < p) & (i <= last) DO Note(e, i); INC(i) END
+    END
+  END;
+  Take(e.data, anchor, e.literals, e.many, end - anchor); INC(e.many, end - anchor)
+END Search;
+
+(* The literals of the block: RFC 8878, section 3.1.1.3.1. *)
+PROCEDURE WriteLiterals(VAR e: Encoder; VAR at: INTEGER);
+VAR counts: I.Counts; code: C.Code; i, k, n, s, kinds, begin, body, streams, part, from, to, form, size, v, head: INTEGER; packed: BOOLEAN;
+BEGIN
+  n := e.many; begin := at; kinds := 0;
+  FOR i := 0 TO n - 1 DO INC(counts[e.literals[i]]) END;
+  FOR s := 0 TO 255 DO IF counts[s] > 0 THEN INC(kinds) END END;   (* LIMITS.md#fixed-by-the-standard *)
+  packed := (kinds > 1) & (n >= 32);   (* LIMITS.md#parts-of-a-block *)
+  IF packed THEN
+    C.Build(counts, code); size := 0;
+    FOR s := 0 TO 255 DO INC(size, counts[s] * code.length[s]) END;   (* LIMITS.md#fixed-by-the-standard *)
+    packed := (size DIV 8 + 16 < n) & (size DIV 8 < C.Enough)   (* otherwise it saves nothing; and `out` has no room for more, with all around it *)
+  END;
+  IF packed THEN
+    streams := 4; IF n < 256 THEN streams := 1; head := 3 ELSIF n < 1024 THEN head := 3 ELSIF n < 16384 THEN head := 4 ELSE head := 5 END;   (* LIMITS.md#fixed-by-the-standard *)
+    INC(at, head); body := at;
+    packed := C.DescribeCode(code, e.out, at);
+    IF packed THEN
+      part := n; form := 0; from := at; IF streams = 4 THEN part := (n + 3) DIV 4; form := head - 2; INC(at, 6) END;
+      FOR k := 0 TO streams - 1 DO
+        to := (k + 1) * part; IF k = streams - 1 THEN to := n END; v := at;
+        C.Stream(code, e.literals, k * part, to, e.out, at); v := at - v;
+        IF (streams = 4) & (k < 3) THEN e.out[from + 2 * k] := v MOD 256; e.out[from + 2 * k + 1] := v DIV 256 END   (* LIMITS.md#fixed-by-the-standard *)
+      END;
+      size := at - body; packed := size + 5 < n;
+      IF packed THEN
+        IF head = 3 THEN v := 2 + 4 * form + 16 * n + LSL(size, 14) ELSIF head = 4 THEN v := 2 + 4 * form + 16 * n + LSL(size, 18) ELSE v := 2 + 4 * form + 16 * n + LSL(size, 22) END;
+        FOR i := 0 TO head - 1 DO e.out[begin + i] := v MOD 256; v := v DIV 256 END
+      END
+    END
+  END;
+  IF ~packed THEN   (* as they are, or one for all *)
+    at := begin; v := ORD((kinds = 1) & (n > 1));
+    IF n < 32 THEN e.out[at] := v + 8 * n; INC(at)
+    ELSIF n < 4096 THEN e.out[at] := v + 4 + n MOD 16 * 16; e.out[at + 1] := n DIV 16; INC(at, 2)
+    ELSE e.out[at] := v + 12 + n MOD 16 * 16; e.out[at + 1] := n DIV 16 MOD 256; e.out[at + 2] := n DIV 4096; INC(at, 3)
+    END;
+    IF v = 1 THEN n := 1 END;
+    FOR i := 0 TO n - 1 DO e.out[at] := e.literals[i]; INC(at) END
+  END
+END WriteLiterals;
+
+(* Bits, in sixteenths, that `counts` take with these shares; a very large number if a symbol has none. *)
+PROCEDURE Cost(counts, shares: I.Counts; symbols, log: INTEGER): INTEGER;
+VAR s, h, sum: INTEGER;
+BEGIN
+  sum := 0;
+  FOR s := 0 TO symbols - 1 DO
+    IF counts[s] > 0 THEN
+      IF shares[s] = 0 THEN sum := I.MaxBlock * 256
+      ELSE h := I.Highest(ABS(shares[s])); INC(sum, counts[s] * (16 * (log - h) - (ABS(shares[s]) * 16 DIV LSL(1, h) - 16))) END
+    END
+  END
+RETURN sum
+END Cost;
+
+(* Choose the table for one of the three codes, and write its description if it needs one. The result is its mode. *)
+PROCEDURE Choose(VAR e: Encoder; kind, symbols, mostLog: INTEGER; counts: I.Counts; VAR t: C.Table; VAR at: INTEGER): INTEGER;
+VAR s, kinds, highest, only, mode, standard, begin, n: INTEGER; own: C.Table;
+BEGIN
+  kinds := 0; highest := 0; FOR s := 0 TO symbols - 1 DO IF counts[s] > 0 THEN INC(kinds); highest := s + 1; only := s END END;
+  I.Predefined(kind, t.shares, n, t.log); standard := 0;
+  IF highest > n THEN standard := I.MaxBlock * 256 ELSE standard := Cost(counts, t.shares, highest, t.log) END; n := 0;
+  IF kinds = 1 THEN mode := 1; t.log := 0; FOR s := 0 TO symbols - 1 DO t.shares[s] := 0 END; t.shares[only] := 1; e.out[at] := only; INC(at)
+  ELSE
+    own.log := I.Highest(e.count) - 1; IF own.log < 5 THEN own.log := 5 END; IF LSL(1, own.log) < 2 * kinds THEN own.log := I.Highest(2 * kinds) + 1 END;   (* LIMITS.md#fixed-by-the-standard *)
+    IF own.log > mostLog THEN own.log := mostLog END;
+    C.Share(counts, highest, e.count, own.log, own.shares); begin := at; C.Describe(own, e.out, at);
+    IF Cost(counts, own.shares, highest, own.log) + 128 * (at - begin) < standard THEN mode := 2; t.log := own.log; t.shares := own.shares
+    ELSE mode := 0; at := begin
+    END
+  END;
+  C.Prepare(t, symbols)
+RETURN mode
+END Choose;
+
+(* The sequences of the block: RFC 8878, section 3.1.1.3.2. FALSE if they take more room than the block itself. *)
+PROCEDURE WriteSequences(VAR e: Encoder; VAR at: INTEGER): BOOLEAN;
+VAR cl, co, cm: I.Counts; tl, to, tm: C.Table; i, modes, place: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF e.count < 128 THEN e.out[at] := e.count; INC(at)
+  ELSE e.out[at] := 128 + e.count DIV 256; e.out[at + 1] := e.count MOD 256; INC(at, 2)
+  END;
+  IF e.count > 0 THEN
+    FOR i := 0 TO e.count - 1 DO INC(cl[C.LengthCode(e.lengths[i])]); INC(co[I.Highest(e.offsets[i])]); INC(cm[C.MatchCode(e.matches[i])]) END;
+    place := at; INC(at);
+    modes := Choose(e, I.Lengths, I.LengthCodes, 9, cl, tl, at) * 64; INC(modes, Choose(e, I.Offsets, I.OffsetCodes, 8, co, to, at) * 16);   (* LIMITS.md#fixed-by-the-standard *)
+    INC(modes, Choose(e, I.Matches, I.MatchCodes, 9, cm, tm, at) * 4); e.out[place] := modes;   (* LIMITS.md#fixed-by-the-standard *)
+    ok := C.Sequences(e.lengths, e.offsets, e.matches, e.count, tl, to, tm, e.out, at)
+  END
+RETURN ok
+END WriteSequences;
+
+(* Drop the older half of the data, and move the places in the chains with it. *)
+PROCEDURE Slide(VAR e: Encoder);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO Window - 1 DO
+    e.data[i] := e.data[i + Window];
+    IF e.chain[i] > Window THEN e.chain[i] := e.chain[i] - Window ELSE e.chain[i] := 0 END
+  END;
+  FOR i := 0 TO Heads - 1 DO IF e.heads[i] > Window THEN e.heads[i] := e.heads[i] - Window ELSE e.heads[i] := 0 END END;
+  e.start := Window; e.end := Window
+END Slide;
+
+(* Pack data[start .. end) as one block, behind what is in out already. *)
+PROCEDURE WriteBlock(VAR e: Encoder; last: BOOLEAN);
+VAR n, i, r1, r2, r3, kind, size, at, head: INTEGER; same, ok: BOOLEAN;
+BEGIN
+  n := e.end - e.start; r1 := e.r1; r2 := e.r2; r3 := e.r3; at := e.to + 3; kind := 0; size := n;
+  same := n > 1; IF same THEN same := Common(e.data, e.start, e.start + 1, e.end) = n - 1 END;
+  IF same THEN kind := 1; e.out[at] := e.data[e.start]; INC(at)
+  ELSIF n > 8 THEN   (* LIMITS.md#parts-of-a-block *)
+    Search(e); WriteLiterals(e, at); ok := at < C.Enough; IF ok THEN ok := WriteSequences(e, at) END;
+    IF ok & (at - e.to - 3 < n) THEN kind := 2; size := at - e.to - 3 END
+  END;
+  IF kind = 0 THEN
+    e.r1 := r1; e.r2 := r2; e.r3 := r3; at := e.to + 3;   (* the reader does not see the offsets either *)
+    Take(e.data, e.start, e.out, at, n); INC(at, n)
+  END;
+  head := ORD(last) + 2 * kind + 8 * size; e.out[e.to] := head MOD 256; e.out[e.to + 1] := head DIV 256 MOD 256; e.out[e.to + 2] := head DIV 65536;
+  e.to := at; e.start := e.end;
+  IF e.start = 2 * Window THEN Slide(e) END
+END WriteBlock;
+
+PROCEDURE Little(VAR e: Encoder; v, n: INTEGER);
+BEGIN WHILE n > 0 DO e.out[e.to] := v MOD 256; v := v DIV 256; INC(e.to); DEC(n) END
+END Little;
+
+(* The header of the frame: RFC 8878, section 3.1.1.1. Content that is not larger than the window is its own window. *)
+PROCEDURE WriteHeader(VAR e: Encoder);
+VAR field, single: INTEGER;
+BEGIN
+  single := ORD((e.size >= 0) & (e.size <= Window)); field := 0;
+  IF e.size >= 100000000H THEN field := 3 ELSIF e.size >= 65792 THEN field := 2 ELSIF e.size >= 256 THEN field := 1 END;   (* LIMITS.md#fixed-by-the-standard *)
+  Little(e, 0FD2FB528H, 4); Little(e, field * 64 + single * 32 + 4, 1);   (* 4: there will be a checksum *)
+  IF single = 0 THEN Little(e, (WindowLog - 10) * 8, 1) END;
+  IF field = 1 THEN Little(e, e.size - 256, 2) ELSIF field > 0 THEN Little(e, e.size, LSL(1, field)) ELSIF single = 1 THEN Little(e, e.size, 1) END;
+  e.begun := TRUE
+END WriteHeader;
+
+(* Clear the heads: fewer for little data, which also has so few places that 4 bytes tell enough. *)
+PROCEDURE Prepare(VAR e: Encoder);
+VAR bits, i, n: INTEGER;
+BEGIN
+  bits := HeadBits; e.fifth := 2971215073;
+  IF (e.size >= 0) & (e.size < Heads DIV 2) THEN bits := I.Highest(e.size + 128) + 1; e.fifth := 0 END;   (* LIMITS.md#search-for-repeats *)
+  e.shift := 32 - bits; n := LSL(1, bits); FOR i := 0 TO n - 1 DO e.heads[i] := 0 END
+END Prepare;
+
+(* Write the block that waits. Nothing may be left in `out`. *)
+PROCEDURE Pack(VAR e: Encoder; last: BOOLEAN);
+VAR n: INTEGER;
+BEGIN
+  IF ~e.begun THEN IF last THEN e.size := e.taken END; WriteHeader(e); Prepare(e) END;
+  n := e.end - e.start; I.UpdateHash(e.hash, e.literals, n); Keep(e.literals, e.data, e.start, n);
+  WriteBlock(e, last); IF last THEN Little(e, I.HashValue(e.hash), 4) END
+END Pack;
+
+(** Start a frame. `size` is the number of bytes that will come, or Unknown. Say it if you know it: it goes into the header, so that
+    readers can prepare the room, and some programs refuse a frame without it. It is a promise that is kept: Step refuses data that is
+    too much, and Finish a frame that still lacks some, both with InvalidRange and without a change. So no frame has a wrong size.
+
+    The result is Ok, or InvalidRange if `size` is less than Unknown; then nothing has changed. *)
+PROCEDURE Open*(VAR e: Encoder; size: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF size < Unknown THEN status := InvalidRange
+  ELSE
+    e.state := Writing; e.size := size; e.taken := 0; e.begun := FALSE; I.ResetHash(e.hash);
+    e.start := 0; e.end := 0; e.from := 0; e.to := 0; e.r1 := 1; e.r2 := 4; e.r3 := 8; status := Ok
+  END
+RETURN status
+END Open;
+
+(* Hand over what is packed. FALSE means that some is left for lack of room. *)
+PROCEDURE Drain(VAR e: Encoder; VAR dst: ARRAY OF BYTE; VAR room: Bytes.Range): BOOLEAN;
+VAR n: INTEGER; empty: BOOLEAN;
+BEGIN
+  n := e.to - e.from; IF n > room.count THEN n := room.count END;
+  I.Deliver(e.out, e.from, dst, room.start, n);
+  INC(e.from, n); INC(room.start, n); DEC(room.count, n);
+  empty := e.from = e.to; IF empty THEN e.from := 0; e.to := 0 END
+RETURN empty
+END Drain;
+
+(** Pack from `src[input]` into `dst[room]` until one of them runs out, and move both ranges past what was used. Set `room.start` to 0
+    before the call, and afterwards it is the number of bytes written. `src` and `dst` must be two arrays, and `input` and `room` two
+    variables. Packed bytes come later than the data that they stand for, by up to 128 KiB of it.
+
+    The result is NeedInput or NeedOutput. InvalidRange, also for more data than Open was told, and InvalidState change nothing. *)
+PROCEDURE Step*(VAR e: Encoder; src: ARRAY OF BYTE; VAR input: Bytes.Range; VAR dst: ARRAY OF BYTE; VAR room: Bytes.Range): INTEGER;
+VAR status, n: INTEGER; from, to: Bytes.Range;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), input.start, input.count) OR ~Bytes.ValidRange(LEN(dst), room.start, room.count) THEN status := InvalidRange
+  ELSIF e.state # Writing THEN status := InvalidState
+  ELSIF (e.size >= 0) & (input.count > e.size - e.taken) THEN status := InvalidRange
+  ELSE
+    from := input; to := room; status := Ok;
+    WHILE status = Ok DO
+      IF ~Drain(e, dst, to) THEN status := NeedOutput
+      ELSIF from.count = 0 THEN status := NeedInput
+      ELSIF e.end - e.start = I.MaxBlock THEN Pack(e, FALSE)   (* not before there is more, since the last block has a mark *)
+      ELSE
+        n := I.MaxBlock - (e.end - e.start); IF n > from.count THEN n := from.count END;
+        I.Fetch(src, from.start, e.literals, e.end - e.start, n);
+        INC(e.end, n); INC(e.taken, n); INC(from.start, n); DEC(from.count, n)
+      END
+    END;
+    input := from; room := to
+  END
+RETURN status
+END Step;
+
+(** Say that there is no more data, and write the rest of the frame to `dst[room]`. NeedOutput: empty `room` and call Finish again.
+    Done: the frame is complete. InvalidRange: `room` is not in `dst`, or less data came than Open was told. That and InvalidState
+    change nothing. *)
+PROCEDURE Finish*(VAR e: Encoder; VAR dst: ARRAY OF BYTE; VAR room: Bytes.Range): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(dst), room.start, room.count) THEN status := InvalidRange
+  ELSIF (e.state = Closed) OR (e.state = Ended) THEN status := InvalidState
+  ELSIF (e.size >= 0) & (e.taken < e.size) THEN status := InvalidRange
+  ELSE
+    status := NeedOutput;
+    IF Drain(e, dst, room) THEN
+      IF e.state = Writing THEN Pack(e, TRUE); e.state := Ending; IF Drain(e, dst, room) THEN status := Done END ELSE status := Done END
+    END;
+    IF status = Done THEN e.state := Ended END
+  END
+RETURN status
+END Finish;
+END Zstd.Encoder.
